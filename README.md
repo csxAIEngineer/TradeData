@@ -51,6 +51,7 @@ make test
 | `make sniper-backtest` | 用 60m 和宏观门跑一击必杀 |
 | `make sniper-chart` | 提示如何把同一笔顺序单仓画成 HTML |
 | `make sniper-web` | 本机打开图表页面，结果写到 `var/sniper-web` |
+| `make sniper-watch` | 常驻监听 SOXLBUSDT/SOXSBUSDT 的 sniper 策略状态，三层对齐时告警 |
 | `make down` | 停止容器，数据卷保留 |
 
 一击必杀要先有 60 分钟 K 线，再有宏观日频：
@@ -88,6 +89,14 @@ uv run dataprice bn-backfill --symbol SOXSBUSDT --months 6 --freq 5m --freq 30m 
 或 `make soxl-backfill` 一次拉两只。库内周期统一记 `5m`/`30m`/`60m`（vision URL 里 60m 是 `1h`），选 5m 时同时写入能配齐的 10m。月文件缺失（vision 有时延迟发布整月）自动回退该月日文件；上市前的月份没有任何文件，记入跳过名单，不中断。标的按交易所原名入库，和 `BTC-USDT`/`BTCUSDT` 互不覆盖。`BTCUSDT` 仍走 `binance-backfill`，`bn-backfill` 会拒绝它。
 
 注意：代币化标的的价格跟踪 underlying ETF，但交易所近乎全天成交，美股休市时段的 K 线流动性薄。underlying 本身的长历史日线（2010 年起，Yahoo 源）在 `var/soxl-soxs/`，与这里的交易所 K 线是两份数据。
+
+监听这两只标的的策略状态：
+
+```shell
+uv run dataprice sniper-watch --symbols SOXLBUSDT,SOXSBUSDT --interval 300 --months 3
+```
+
+每轮从 Binance REST 补已完成的 60m K 线（vision 文件要等 UTC 日结束才发布），再走与 `sniper-backtest` 相同的 stored view 评估宏观门、日线偏向、最近一根已完成 4H 的回踩和顺序单仓持仓。状态写到 `var/sniper-watch/<标的>.json`；空仓 + 门开 + 偏向匹配 + 回踩同时成立时打 WARNING。参数锁死 v0.1，只监听不下单。
 
 ## 代码分层
 

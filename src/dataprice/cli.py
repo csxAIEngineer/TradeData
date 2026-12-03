@@ -128,6 +128,22 @@ def main(argv: list[str] | None = None) -> None:
         default="var/sniper-web",
         help="运行结果目录。默认 var/sniper-web，已在 .gitignore 的 var/ 里",
     )
+    watch = sub.add_parser(
+        "sniper-watch",
+        help="常驻监听标的的 sniper 策略状态：补最新 K 线，三层对齐时告警",
+        description=(
+            "常驻监听。每轮从 Binance REST 补已完成 60m K 线，走与 sniper-backtest 相同的"
+            "stored view 评估宏观门、日线偏向、最近 4H 回踩和持仓。参数锁死 v0.1，只监听不下单。"
+        ),
+    )
+    watch.add_argument("--symbols", default="SOXLBUSDT,SOXSBUSDT", help="逗号分隔的 Binance 现货标的")
+    watch.add_argument("--interval", type=int, default=300, help="轮询间隔秒，默认 300，至少 30")
+    watch.add_argument("--months", type=int, default=3, help="回测窗口，大约 30 天算一个月，默认 3")
+    watch.add_argument(
+        "--output-dir",
+        default="var/sniper-watch",
+        help="状态 JSON 目录。默认 var/sniper-watch，已在 .gitignore 的 var/ 里",
+    )
     macro = sub.add_parser(
         "macro-backfill",
         help="写入 DXY、10Y TIPS、HY OAS、VIX，并合成 factor_macro_gate v0.1",
@@ -349,6 +365,27 @@ def main(argv: list[str] | None = None) -> None:
         if args.port < 1 or args.port > 65535:
             parser.error("port 必须在 1 到 65535")
         serve_sniper_web(host=args.host, port=args.port, output_dir=Path(args.output_dir))
+    elif args.command == "sniper-watch":
+        from pathlib import Path
+
+        from dataprice.strategy.sniper.watch import run_watch
+
+        symbols = tuple(part.strip() for part in args.symbols.split(",") if part.strip())
+        if not symbols:
+            parser.error("symbols 不能为空")
+        if args.interval < 30:
+            parser.error("interval 至少 30 秒")
+        if args.months < 1:
+            parser.error("months 必须 >= 1")
+        try:
+            run_watch(
+                symbols,
+                interval_s=args.interval,
+                months=args.months,
+                output_dir=Path(args.output_dir),
+            )
+        except KeyboardInterrupt:
+            logging.info("监听已停止")
     elif args.command == "macro-backfill":
         from dataprice.strategy.sniper.fetch import fetch_macro_book
         from dataprice.strategy.sniper.macro_gate import parse_macro_csv
