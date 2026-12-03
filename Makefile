@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help install up down bootstrap smoke feed backfill flow-backfill binance-backfill bn-backfill soxl-backfill backtest sniper-backtest sniper-chart sniper-web sniper-watch macro-backfill test health
+.PHONY: help install up down bootstrap smoke feed backfill flow-backfill binance-backfill bn-backfill soxl-backfill backtest sniper-backtest sniper-chart sniper-web sniper-watch sox-channel macro-backfill test health
 
 help:
 	@printf '%s\n' \
@@ -20,6 +20,7 @@ help:
 		'make sniper-chart  提示如何把顺序单仓画成 HTML。文件写到仓库外' \
 		'make sniper-web    本机图表页面，默认 http://127.0.0.1:8765/' \
 		'make sniper-watch  常驻监听 SOXLBUSDT/SOXSBUSDT 的 sniper 策略状态' \
+		'make sox-channel  SOX 通道震荡 v0.1 回测，默认 2026-10-01 起' \
 		'make macro-backfill  提示宏观回补命令。日频用 CSV 或 --fetch' \
 		'make test       运行不依赖数据库的单元测试' \
 		'make down       停止容器，保留数据卷'
@@ -79,6 +80,9 @@ sniper-web:
 
 sniper-watch:
 	uv run dataprice sniper-watch --symbols SOXLBUSDT,SOXSBUSDT --interval 300 --months 3 --output-dir var/sniper-watch
+
+sox-channel:
+	uv run dataprice sox-channel-backtest --start 2026-10-01
 
 macro-backfill:
 	@printf '%s\n' \

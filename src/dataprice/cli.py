@@ -166,6 +166,22 @@ def main(argv: list[str] | None = None) -> None:
         ),
     )
     ft.add_argument("--source", required=True, help="freqtrade futures 数据目录")
+    sox = sub.add_parser(
+        "sox-channel-backtest",
+        help="用 60m 跑 SOX 通道震荡 v0.1（range 回归中轨 + trend 顺势 + 日线护栏）",
+        description=(
+            "SOX 通道震荡 v0.1。通道 SMA20 前移一根，regime 滞回，日线护栏反接飞刀，"
+            "波动率目标风险（权益×1.5%，名义帽 3x），资金费按 rate×qty×mark 建模。"
+            "参数锁在 sox_channel.evaluated_params()。命令行只覆盖 fee/slippage/equity/窗口。"
+        ),
+    )
+    sox.add_argument("--symbol", default="SOXLUSDT-PERP")
+    sox.add_argument("--start", default="2026-10-01", help="UTC 起始，包含该时刻。YYYY-MM-DD 或 ISO 时间。默认 2026-10-01")
+    sox.add_argument("--end", help="UTC 结束，不包含该时刻。默认现在")
+    sox.add_argument("--equity", type=float, default=1000.0, help="初始权益，默认 1000")
+    sox.add_argument("--fee-maker", type=float, default=None, help="止盈 maker 费率，默认 0.0002")
+    sox.add_argument("--fee-taker", type=float, default=None, help="进场/止损 taker 费率，默认 0.0005")
+    sox.add_argument("--slippage-bps", type=float, default=None, help="不利滑点基点，默认 2")
     args = parser.parse_args(argv)
     if args.command == "bootstrap":
         from dataprice.bootstrap import bootstrap
@@ -430,6 +446,42 @@ def main(argv: list[str] | None = None) -> None:
         except (OSError, RuntimeError, ValueError) as exc:
             parser.error(str(exc))
         logging.info("宏观日频 %s 行，factor_macro_gate v0.1 %s 行", daily_n, gate_n)
+    elif args.command == "sox-channel-backtest":
+        from dataclasses import replace
+        from datetime import datetime
+        from decimal import Decimal
+
+        from dataprice.strategy.sox_channel.backtest import parse_time, run_stored_sox_channel
+        from dataprice.strategy.sox_channel.params import evaluated_params as sox_evaluated_params
+        from dataprice.strategy.sox_channel.report import format_sox_channel_report
+        from dataprice.timeutil import UTC
+
+        try:
+            start_at = parse_time(args.start)
+            end_at = parse_time(args.end) if args.end else datetime.now(UTC)
+            if start_at >= end_at:
+                raise ValueError("start 必须早于 end")
+        except ValueError as exc:
+            parser.error(str(exc))
+        overrides: dict = {"equity": Decimal(str(args.equity))}
+        if args.fee_maker is not None:
+            overrides["fee_maker"] = args.fee_maker
+        if args.fee_taker is not None:
+            overrides["fee_taker"] = args.fee_taker
+        if args.slippage_bps is not None:
+            overrides["slippage_bps"] = args.slippage_bps
+        sox_params = replace(sox_evaluated_params(), **overrides)
+        try:
+            sox_result = run_stored_sox_channel(
+                symbol=args.symbol,
+                start=start_at,
+                end=end_at,
+                params=sox_params,
+            )
+        except (RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        for line in format_sox_channel_report(sox_result, sox_params).splitlines():
+            logging.info("%s", line)
     else:
         parser.error(args.command)
 

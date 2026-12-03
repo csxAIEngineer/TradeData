@@ -53,6 +53,7 @@ make test
 | `make sniper-chart` | 提示如何把同一笔顺序单仓画成 HTML |
 | `make sniper-web` | 本机打开图表页面，结果写到 `var/sniper-web` |
 | `make sniper-watch` | 常驻监听 SOXLBUSDT/SOXSBUSDT 的 sniper 策略状态，三层对齐时告警 |
+| `make sox-channel` | SOX 通道震荡 v0.1 回测（SOXLUSDT-PERP，默认 2026-10-01 起） |
 | `make down` | 停止容器，数据卷保留 |
 
 一击必杀要先有 60 分钟 K 线，再有宏观日频：
@@ -107,6 +108,18 @@ freqtrade 的数据和策略已迁入本仓库（freqtrade 目录可删除）：
 - **策略源码归档**：`doc/ft-archive/strategies/`（channel v1_1、voltarget 变体、grid、hybrid、tsmom 及 ChannelDetect 研究组）；配置在 `doc/ft-archive/configs/`。
 - **回测结果/数据库/杠杆表归档**：`var/ft-archive/`（本地保存，不进版本库）。
 - channel 策略的原生移植在 `dataprice.strategy.channel`，验收标准是逐笔复现 freqtrade 导出结果。
+
+### SOX 通道震荡 v0.1
+
+旧 freqtrade channel 在 SOXL/SOXS 合约上实证失败（固定 10x + 宽度缩放止损 → 13 笔强平；
+熊市反弹接飞刀；2:5 盈亏比要 71% 胜率）。重新设计的原生策略在 `dataprice.strategy.sox_channel`，
+规则与依据见 `doc/sox_channel_v0.md`：range 淡出回归中轨（盈亏比 ~2:1）、日线护栏锁飞刀、
+波动率目标尺寸（杠杆帽 3x，构造上杜绝强平）、资金费建模。
+
+```shell
+uv run dataprice sox-channel-backtest --start 2026-10-01
+uv run dataprice sox-channel-backtest --start 2026-05-15   # 全历史对照
+```
 
 ## 代码分层
 
