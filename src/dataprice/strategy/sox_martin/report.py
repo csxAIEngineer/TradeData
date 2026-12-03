@@ -1,16 +1,18 @@
-"""SOX 做多马丁网格 v0.1 的文字结果与 tp_widths×杠杆扫描表。
+"""SOX 做多马丁网格的文字结果与扫描表（v0.1 tp_widths×杠杆 / v0.2 tp_pct×杠杆）。
 
 马丁专用口径：**必须同时报已实现曲线和标记曲线**。已实现只平盈利单，永远漂亮；
 标记含浮亏，是真实风险。两条曲线的差就是马丁的幻觉来源。
+v0.2 报告标注版本 + 锚定价 P0 + 固定档位表（价格/预留预算/qty/TP）。
 """
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Sequence
 
-from dataprice.contracts import q_cash
+from dataprice.contracts import QTY_QUANT, q_cash
 from dataprice.strategy.sox_martin.backtest import SoxMartinResult
+from dataprice.strategy.sox_martin.grid import tp_price
 from dataprice.strategy.sox_martin.params import SoxMartinParams, evaluated_params
 
 
@@ -52,22 +54,64 @@ def format_sox_martin_report(
     else:
         inv_text = "样本末库存：无未平仓。"
 
-    lines = [
-        f"SOX 做多马丁网格 {params.version}：只做多、永不止损、每单独立 TP、全仓强平建模。",
-        (
+    if params.range_mode == "full":
+        p0_text = f"{result.anchor_price:.6f}" if result.anchor_price is not None else "未锚定"
+        anchor_text = (
+            f"锚定 P0 = {p0_text}（交易窗口第一根 bar 收盘，固定不重锚）；"
+            f"档位 down_1..down_{params.rung_count} = P0 × ladder_fractions"
+            f"（{'/'.join(f'{f:g}' for f in params.ladder_fractions)}），覆盖 0→P0 全范围，"
+            f"顶档=P0 开局即成交，不随 mid/width 滚动。路径下穿 maker 买入，每档一笔，"
+            f"TP 后同档位价重新武装，新下穿再进（做T循环）。无斜率门、无日线护栏、无 pause。"
+        )
+        tp_text = (
+            f"TP = entry × (1 + {params.tp_pct:g})（冻结，maker）；开盘跳空穿 TP 按 TP 价。"
+            f"成本护栏：TP 距离 ≥ {params.cost_multiple:g}×(maker+maker)×entry。"
+        )
+        size_text = (
+            f"尺寸：每档预算 = 初始权益 × {params.max_total_leverage:g} / {params.rung_count}"
+            f"（锚定时固定，TP 利润复利进权益但不改预留预算）；qty = 档预算/档位价（向下取整，深档同币量更大）；"
+            f"总名义帽 = 初始权益（锚定时）× {params.max_total_leverage:g}（固定，预留保证："
+            f"资金费/浮亏造成的权益微降不拒预留档；强平检查仍用当前标记权益）。"
+        )
+    else:
+        anchor_text = (
             f"通道 mid/width = SMA{params.length} 前移一根（无前视）；买档 down_1..down_{params.rung_count}，"
             f"路径下穿 maker 买入，每档一笔，TP 后重新武装需新下穿（做T循环）。"
             f"无斜率门、无日线护栏、无 pause。"
-        ),
-        (
+        )
+        tp_text = (
             f"TP = entry + {params.tp_widths:g}×width_at_entry（冻结，maker）；开盘跳空穿 TP 按 TP 价。"
             f"成本护栏：TP 距离 ≥ {params.cost_multiple:g}×(maker+maker)×entry。"
-        ),
-        (
+        )
+        size_text = (
             f"尺寸：每档名义 = 权益 × {params.max_total_leverage:g} / {params.rung_count} × 归一化马丁权重"
             f"（m={params.martin_mult:g}{'，等权' if params.martin_mult == 1 else '，深档加倍'}）；"
             f"总名义帽 = 权益 × {params.max_total_leverage:g}（超限拒新档）；权益复利。"
-        ),
+        )
+    rung_table: list[str] = []
+    if params.range_mode == "full" and result.rung_levels:
+        rung_table = [
+            "",
+            "固定档位表（预留预算锚定时固定）：",
+            "| 档位 | 价格 | 预留预算 | qty | TP |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ]
+        for k, (level, budget) in enumerate(
+            zip(result.rung_levels, result.rung_budgets), start=1
+        ):
+            # 与引擎一致：向下取整保证名义 ≤ 预算（预留保证语义）。
+            qty = (budget / level).quantize(QTY_QUANT, rounding=ROUND_DOWN)
+            target = tp_price(level, level * Decimal(str(params.tp_pct)))
+            rung_table.append(
+                f"| down_{k} | {level:.6f} | {q_cash(budget):.4f} | {qty} | {target:.6f} |"
+            )
+
+    lines = [
+        f"SOX 做多马丁网格 {params.version}：只做多、永不止损、每单独立 TP、全仓强平建模。",
+        anchor_text,
+        tp_text,
+        size_text,
+        *rung_table,
         (
             f"强平边界：每根 bar 收盘标记权益 ≤ mmr({params.mmr:g})×总名义 → 全部按收盘 taker+滑点强平，回测终止。"
             f"费用：进场/TP maker {params.fee_maker:g}，强平 taker {params.fee_taker:g} + {params.slippage_bps:g} bps。"
@@ -102,20 +146,23 @@ def format_sox_martin_report(
 
 
 def format_martin_scan(rows: Sequence[dict]) -> str:
-    """tp_widths×max_total_leverage 扫描表。
+    """TP×max_total_leverage 扫描表。v0.1 行带 tp_widths；v0.2 行带 tp_pct。
 
-    rows 每项：window/tp_widths/leverage/realized_ret/mark_ret/max_float_loss/
+    rows 每项：window/tp_widths 或 tp_pct/leverage/realized_ret/mark_ret/max_float_loss/
     liquidated(bool)/inventory_float(Decimal|None)。
     """
+    use_pct = bool(rows) and "tp_pct" in rows[0]
+    tp_header = "tp_pct" if use_pct else "tp_widths"
     lines = [
-        "| 窗口 | tp_widths | 杠杆 | 已实现收益 | 标记收益 | 最大浮亏 | 强平 | 末库存浮亏 |",
+        f"| 窗口 | {tp_header} | 杠杆 | 已实现收益 | 标记收益 | 最大浮亏 | 强平 | 末库存浮亏 |",
         "| --- | ---: | ---: | ---: | ---: | ---: | :---: | ---: |",
     ]
     for r in rows:
         inv = r.get("inventory_float")
         inv_text = _signed(q_cash(Decimal(str(inv)))) if inv is not None else "—"
+        tp_text = f"{r['tp_pct']:.0%}" if use_pct else f"{r['tp_widths']:g}"
         lines.append(
-            f"| {r['window']} | {r['tp_widths']:g} | {r['leverage']:g} | "
+            f"| {r['window']} | {tp_text} | {r['leverage']:g} | "
             f"{r['realized_ret']:+.2%} | {r['mark_ret']:+.2%} | "
             f"{Decimal(str(r['max_float_loss'])):.2f} | "
             f"{'有' if r['liquidated'] else '无'} | {inv_text} |"

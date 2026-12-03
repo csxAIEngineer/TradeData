@@ -1,8 +1,18 @@
-"""SOX 做多马丁网格 v0.1 的回测。判断本身不读库。
+"""SOX 做多马丁网格的回测（v0.1 channel / v0.2 full）。判断本身不读库。
 
 只做多、永不止损、每单独立 TP、全仓强平建模（契约 doc/sox_martin_v0.md）。
 多仓并发账本比 sox_grid 简单（无 SL、无 pause、无斜率门、无日线护栏），但多了
 **逐 bar 标记权益**和**全仓强平**——马丁报告的生命线。
+
+v0.2（range_mode="full"）差量：档位锚定全范围——P0 = 交易窗口第一根 bar 收盘
+（trade_start 处锚定，固定不重锚），rung_k = P0×ladder_fractions[k]，不随 mid/width
+滚动、不依赖通道暖机；每档预算 = 初始权益×lev/rung_count **锚定时固定**（TP 利润
+复利进权益但不改预留预算），qty = 档预算/档位价（向下取整保证名义≤预算）；
+TP = entry×(1+tp_pct)。**预留保证帽**：总名义帽 = 初始权益（锚定时）×lev 固定，
+资金费/浮亏造成的权益微降不拒预留档；强平检查仍用当前标记权益（真实风险边界不变，
+lev>1 时权益下降使有效杠杆略升、强平略早——预留语义的自然代价）。
+v0.1（channel）路径逐字保留：档位 = mid−k×width 随中枢滚动，TP = entry+tp_widths×width，
+每档名义 = 当前权益×lev/rung_count×马丁权重（复利），帽 = 当前权益×lev。
 
 路径分段事件处理沿用 sox_grid：绿 O→L→H→C、红 O→H→L→C；同价出场先于入场；
 开仓段不自平（本段新开的仓不在出场快照里）；本段平仓重新武装的档位不在入场
@@ -21,7 +31,7 @@
 funding_accrued；平仓单 pnl = 毛利 − 双边费用（**不含资金费**，资金费已单独扣），
 trade.funding_paid 记录该仓持仓期间被扣的合计，供审计。强平后终止，后续 funding 不计。
 
-尺寸：每档名义 = 权益 × max_total_leverage / rung_count × 归一化马丁权重；
+尺寸（channel）：每档名义 = 权益 × max_total_leverage / rung_count × 归一化马丁权重；
 总名义帽 = 权益 × max_total_leverage（当前权益，复利），超限拒新档计数。
 权益复利：每笔 TP 平仓后权益 += pnl。
 
@@ -34,11 +44,11 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Literal, Sequence
 
 from dataprice.config import Settings
-from dataprice.contracts import q_cash, q_px, q_qty
+from dataprice.contracts import QTY_QUANT, q_cash, q_px, q_qty
 from dataprice.strategy.candles import Candle, assert_sorted, candles_from_frame
 from dataprice.strategy.sox_channel.backtest import (
     FundingEvent,
@@ -49,9 +59,11 @@ from dataprice.strategy.sox_channel.backtest import (
     parse_time,
 )
 from dataprice.strategy.sox_martin.grid import (
+    anchored_rungs,
     buy_rung,
     channel_series,
     entry_crosses,
+    full_budgets,
     martin_weights,
     segments,
     tp_cost_guard_ok,
@@ -130,6 +142,10 @@ class SoxMartinResult:
     max_float_loss: Decimal  # 逐 bar 最大浮亏（已实现 − 标记，取正）
     liquidation: LiquidationEvent | None
     open_inventory: OpenInventory | None
+    # v0.2 full 模式锚定信息（channel 模式为 None/空）：P0、固定档位表、固定预留预算。
+    anchor_price: Decimal | None = None
+    rung_levels: tuple[Decimal, ...] = ()
+    rung_budgets: tuple[Decimal, ...] = ()
 
 
 @dataclass
@@ -168,6 +184,22 @@ def run_sox_martin(
     events = tuple(sorted(funding, key=lambda ev: ev.ts))
     for ev in events:
         ensure_aware(ev.ts)
+
+    # v0.2 full：锚定 P0 = 交易窗口第一根 bar 收盘（固定不重锚）。档位与预留预算
+    # 在锚定时一次性固定；只用锚定根自己的收盘，入场只发生在锚定根及之后（无前视）。
+    full = params.range_mode == "full"
+    anchor_price: Decimal | None = None
+    levels: tuple[Decimal, ...] = ()
+    budgets: tuple[Decimal, ...] = ()
+    if full:
+        for bar in candles:
+            if trade_start is None or bar.open_ts >= trade_start:
+                anchor_price = _px(bar.close)
+                levels = anchored_rungs(anchor_price, params.ladder_fractions)
+                budgets = full_budgets(
+                    params.equity, params.max_total_leverage, params.rung_count, params.martin_mult
+                )
+                break
 
     equity = params.equity
     realized_curve: list[Decimal] = [equity]
@@ -225,22 +257,33 @@ def run_sox_martin(
         nonlocal cap_rejects, cost_skips, peak, peak_notional
         if equity <= 0:
             return
-        level = buy_rung(mid_d, width_d, k)
+        level = levels[k - 1] if full else buy_rung(mid_d, width_d, k)
         if level <= 0:
             return
-        tp_dist = Decimal(str(params.tp_widths)) * width_d
+        # full: TP 距离 = entry×tp_pct；channel: tp_widths×width_at_entry。
+        tp_dist = level * Decimal(str(params.tp_pct)) if full else Decimal(str(params.tp_widths)) * width_d
         if not tp_cost_guard_ok(
             tp_dist, level, cost_multiple=params.cost_multiple, fee_maker=params.fee_maker
         ):
             cost_skips += 1
             return
-        notional = (
-            equity * Decimal(str(params.max_total_leverage)) / Decimal(params.rung_count) * weights[k - 1]
-        )
-        qty = q_qty(notional / level)
+        if full:
+            # 预留预算锚定时固定（初始权益×lev/5），TP 利润复利进权益但不改预留。
+            notional = budgets[k - 1]
+            # qty 向下取整：保证名义 ≤ 预算（HALF_UP 可能把名义抬过预算，
+            # 五档合计超帽发丝级拒掉最深档——预留保证语义下不允许）。
+            qty = (notional / level).quantize(QTY_QUANT, rounding=ROUND_DOWN)
+        else:
+            notional = (
+                equity * Decimal(str(params.max_total_leverage)) / Decimal(params.rung_count) * weights[k - 1]
+            )
+            qty = q_qty(notional / level)
         if qty <= 0:
             return
-        cap = equity * Decimal(str(params.max_total_leverage))
+        # full: 帽 = 初始权益（锚定时）×lev，固定——预留部署无条件保证，
+        # 资金费/浮亏造成的权益微降不拒预留档（lead 定夺 2026-12-03）。
+        # channel: 帽 = 当前权益×lev（v0.1 原样，复利收缩）。
+        cap = (params.equity if full else equity) * Decimal(str(params.max_total_leverage))
         if open_notional() + qty * level > cap:
             cap_rejects += 1
             return
@@ -280,22 +323,23 @@ def run_sox_martin(
         point = points[index]
         mid_d = _px(point.mid) if point is not None else Decimal("0")
         width_d = _px(point.width) if point is not None else Decimal("0")
+        # full 模式档位/TP 不依赖通道（无需暖机）；channel 模式沿用通道有值且 width>0。
+        context_ok = full or (point is not None and point.width > 0)
 
         # 开盘跳空穿 TP：已有仓按 TP 价 maker 平（有利跳空按目标价）。
-        if point is not None:
+        if context_ok:
             open_d = _px(bar.open)
             for pos in list(open_positions):
                 if open_d >= pos.target:
                     close_tp(pos, bar, index)
 
         can_enter_bar = (
-            point is not None
-            and point.width > 0
+            context_ok
             and (trade_start is None or bar.open_ts >= trade_start)
             and equity > 0
             and index + 1 < len(candles)
         )
-        if point is not None and point.width > 0:
+        if context_ok:
             for p0, p1 in segments(bar.open, bar.high, bar.low, bar.close):
                 if p0 == p1:
                     continue
@@ -311,7 +355,7 @@ def run_sox_martin(
                     for k in range(1, params.rung_count + 1):
                         if k in occupied:
                             continue
-                        level = buy_rung(mid_d, width_d, k)
+                        level = levels[k - 1] if full else buy_rung(mid_d, width_d, k)
                         if entry_crosses(p0d, p1d, level, "buy"):
                             evts.append((level, 1, ("entry", k)))
                 evts.sort(key=lambda e: (e[0] if not downward else -e[0], e[1]))
@@ -401,6 +445,9 @@ def run_sox_martin(
         max_float_loss=max_float_loss,
         liquidation=liquidation,
         open_inventory=open_inventory,
+        anchor_price=anchor_price,
+        rung_levels=levels,
+        rung_budgets=budgets,
     )
 
 

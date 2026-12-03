@@ -1,4 +1,6 @@
-"""SOX 做多马丁网格 v0.1 单测。不连接数据库。
+"""SOX 做多马丁网格 v0.1 语义单测（v01_params() 构造）。不连接数据库。
+
+v0.2（full 模式）单测见 test_sox_martin_v02.py。
 
 覆盖：档位武装与做T循环 / TP 冻结与跳空 / 名义帽 / 马丁权重归一 / 强平触发与终止 /
 双曲线正确性 / 资金费逐时点 / 无前视 / 样本末库存 / 成本护栏 / 无 SL 无斜率门。
@@ -15,7 +17,7 @@ from dataprice.contracts import q_cash, q_px
 from dataprice.strategy.candles import Candle
 from dataprice.strategy.sox_martin.backtest import FundingEvent, run_sox_martin
 from dataprice.strategy.sox_martin.grid import channel_series, martin_weights
-from dataprice.strategy.sox_martin.params import SoxMartinParams, evaluated_params
+from dataprice.strategy.sox_martin.params import SoxMartinParams, evaluated_params, v01_params
 from dataprice.timeutil import UTC
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
@@ -63,7 +65,7 @@ def _freeze(trades) -> list[tuple]:
 
 def test_rung_arming_and_t_cycle():
     """每档一笔；TP 后重新武装需新下穿；同档两次进出 = 做T循环。"""
-    result = run_sox_martin(_t_cycle_bars())
+    result = run_sox_martin(_t_cycle_bars(), v01_params())
     assert result.liquidation is None
     assert result.open_inventory is None
     assert len(result.trades) == 4
@@ -86,7 +88,7 @@ def test_tp_frozen_at_entry_width():
     bars.append(_bar(31, 98.8, 99.5, 88.0, 92.0))
     bars.append(_bar(32, 92.0, 99.0, 91.0, 98.0))
     bars.append(_bar(33, 98.0, 101.5, 97.5, 101.0))  # 上穿冻结 TP=100
-    result = run_sox_martin(bars)
+    result = run_sox_martin(bars, v01_params())
     trade = next(t for t in result.trades if t.entry_index == 30 and t.rung == "down_1")
     points = channel_series(bars, length=20)
     point = points[30]
@@ -106,7 +108,7 @@ def test_gap_through_tp_exits_at_target():
     bars = _flat(30)
     bars.append(_dip(30, low=98.5, close=98.8))
     bars.append(_bar(31, 101.0, 101.5, 100.8, 101.2))  # 开盘 101 > TP 100
-    result = run_sox_martin(bars)
+    result = run_sox_martin(bars, v01_params())
     assert len(result.trades) == 1
     trade = result.trades[0]
     assert trade.reason == "target"
@@ -125,7 +127,7 @@ def test_notional_cap_rejects_after_funding_drain():
             ts=bars[31].open_ts, rate=Decimal("0.3"), mark=Decimal("96")
         )
     ]
-    result = run_sox_martin(bars, funding=funding)
+    result = run_sox_martin(bars, v01_params(), funding=funding)
     assert result.cap_rejects >= 1
     assert result.liquidation is None
     assert result.open_inventory is not None
@@ -151,7 +153,7 @@ def test_martin_mult_sizes_deep_rungs_bigger():
     bars = _flat(30)
     bars.append(_dip(30, low=94.5, close=94.8))  # 五档全穿
     bars.append(_bar(31, 94.8, 101.0, 94.6, 100.5))  # 全部 TP
-    params = SoxMartinParams(martin_mult=2.0)
+    params = v01_params(martin_mult=2.0)
     result = run_sox_martin(bars, params)
     notionals = {t.rung: t.qty * t.entry for t in result.trades}
     assert len(notionals) >= 4
@@ -173,7 +175,7 @@ def test_liquidation_triggers_and_terminates():
         c = o - 1.0
         bars.append(_bar(i, o, o + 0.2, c - 0.2, c))
         price = c
-    params = SoxMartinParams(max_total_leverage=3.0)
+    params = v01_params(max_total_leverage=3.0)
     result = run_sox_martin(bars, params)
     liq = result.liquidation
     assert liq is not None
@@ -203,7 +205,7 @@ def test_low_leverage_survives_same_crash_with_float_loss():
         c = o - 1.0
         bars.append(_bar(i, o, o + 0.2, c - 0.2, c))
         price = c
-    result = run_sox_martin(bars, SoxMartinParams(max_total_leverage=1.0))
+    result = run_sox_martin(bars, v01_params(max_total_leverage=1.0))
     assert result.liquidation is None
     assert result.trades == ()  # 没有 SL，也没有 end 强平
     assert result.open_inventory is not None
@@ -219,7 +221,7 @@ def test_low_leverage_survives_same_crash_with_float_loss():
 def test_dual_curves_correctness():
     """realized 每笔平仓后一点；mark 每根 bar 一点，且可逐 bar 独立复算。"""
     bars = _t_cycle_bars()
-    result = run_sox_martin(bars)
+    result = run_sox_martin(bars, v01_params())
     assert len(result.realized_curve) == 1 + len(result.trades)
     assert len(result.mark_curve) == len(bars)
     # 全 TP 场景已实现曲线单调不减。
@@ -258,7 +260,7 @@ def test_funding_charged_per_event_to_realized_equity():
         FundingEvent(ts=bars[32].open_ts, rate=Decimal("-0.0005"), mark=Decimal("99")),
         FundingEvent(ts=bars[33].open_ts, rate=Decimal("0.0002"), mark=Decimal("99")),  # ==exit_ts，收
     ]
-    result = run_sox_martin(bars, funding=events)
+    result = run_sox_martin(bars, v01_params(), funding=events)
     assert len(result.trades) == 1
     trade = result.trades[0]
     qty = trade.qty
@@ -279,8 +281,8 @@ def test_funding_charged_per_event_to_realized_equity():
 def test_no_lookahead_prefix_equivalence():
     """前缀回测与全量回测在重叠段逐笔一致（决策只用 ≤ t 的 bar）。"""
     bars = _t_cycle_bars()
-    full = run_sox_martin(bars)
-    prefix = run_sox_martin(bars[:33])
+    full = run_sox_martin(bars, v01_params())
+    prefix = run_sox_martin(bars[:33], v01_params())
     overlap = [t for t in full.trades if t.entry_index < 32]
     assert _freeze(prefix.trades) == _freeze(overlap)
     assert prefix.mark_curve == full.mark_curve[:33]
@@ -292,7 +294,7 @@ def test_end_of_sample_inventory_not_liquidated():
     bars.append(_dip(30, low=96.5, close=97.2))  # 进 down_1..down_3（收盘不够 TP）
     bars.append(_bar(31, 97.2, 97.4, 97.0, 97.2))
     bars.append(_bar(32, 97.2, 97.4, 97.0, 97.2))
-    result = run_sox_martin(bars)
+    result = run_sox_martin(bars, v01_params())
     assert result.trades == ()
     inv = result.open_inventory
     assert inv is not None
@@ -310,7 +312,7 @@ def test_cost_guard_skips_narrow_tp():
     bars = [_bar(i, 100.0, 100.001, 99.999, 100.0) for i in range(30)]
     bars.append(_bar(30, 100.0, 100.001, 99.99, 99.995))  # 下穿 down_1≈99.998
     bars.append(_bar(31, 100.0, 100.001, 99.999, 100.0))  # 最后一根不开新档，需垫一根
-    result = run_sox_martin(bars)
+    result = run_sox_martin(bars, v01_params())
     assert result.trades == ()
     assert result.cost_skips >= 1
     assert result.open_inventory is None
@@ -325,7 +327,7 @@ def test_no_slope_gate_entries_in_downtrend():
         c = o - 0.3
         bars.append(_bar(i, o, o + 0.05, c - 0.05, c))
         price = c
-    result = run_sox_martin(bars, SoxMartinParams(max_total_leverage=0.5))
+    result = run_sox_martin(bars, v01_params(max_total_leverage=0.5))
     assert result.liquidation is None
     assert result.open_inventory is not None
     assert result.open_inventory.count >= 2  # 深档随价格下移陆续进场

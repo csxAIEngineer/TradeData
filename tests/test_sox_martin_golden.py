@@ -1,4 +1,7 @@
-"""sox_martin v0.1 锁定参数下的逐笔金样。不连接数据库。
+"""sox_martin v0.1 锁定参数下的逐笔金样（v01_params() 构造，冻结值一字不动）。不连接数据库。
+
+v0.2 升级后 evaluated_params() 已是 full 模式；本金样全部用 v01_params() 预设
+（channel 档位 + width TP）复现 v0.1 语义。v0.2 金样见 test_sox_martin_golden_v02.py。
 
 合成 10m 序列（固定种子）覆盖：
 - A 震荡段（0..399）：平台 100 + 周期性 dip/rally → 多档做T循环（含同根下段进、上段平）；
@@ -22,7 +25,7 @@ from decimal import Decimal
 
 from dataprice.strategy.candles import Candle
 from dataprice.strategy.sox_martin.backtest import FundingEvent, run_sox_martin
-from dataprice.strategy.sox_martin.params import SoxMartinParams, evaluated_params
+from dataprice.strategy.sox_martin.params import v01_params
 from dataprice.timeutil import UTC
 
 GOLDEN_BARS = 1200
@@ -220,7 +223,7 @@ def _freeze(trades) -> list[tuple]:
 def _run_default():
     bars = _golden_bars()
     return run_sox_martin(
-        bars, evaluated_params(), funding=_golden_funding(bars), trade_start=bars[60].open_ts
+        bars, v01_params(), funding=_golden_funding(bars), trade_start=bars[60].open_ts
     )
 
 
@@ -228,7 +231,7 @@ def _run_liquidation():
     bars = _golden_bars()
     return run_sox_martin(
         bars,
-        SoxMartinParams(max_total_leverage=3.0),
+        v01_params(max_total_leverage=3.0),
         funding=_golden_funding(bars),
         trade_start=bars[60].open_ts,
     )
