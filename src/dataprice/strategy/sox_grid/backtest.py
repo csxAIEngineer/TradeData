@@ -1,12 +1,16 @@
-"""SOX 中枢网格 v0.1 的回测。判断本身不读库。
+"""SOX 中枢网格的回测（v0.1/v0.2 由 params 决定）。判断本身不读库。
 
 多仓并发账本（区别于 sox_channel 顺序单仓）。每根 bar 用路径分段事件处理：
 已有仓位的 TP/SL 出场 + 武装档位的入场，按分段内价格先后排序（同价出场先于入场），
 顺序执行。当根新开的仓，开仓那段不能平它，后续分段可以（entry_segment 语义）。
 
-TP 是**动态当根 mid**（"回到中枢"的字面语义），不是冻结价。SL = entry ∓ 2×width_at_entry
-冻结。开盘跳空穿 SL → 按开盘价（taker+滑点）；跳空穿 mid → 按 mid（maker）；同根 SL 优先。
-样本末未平 → 最后收盘 taker，reason=end。
+TP 是**动态当根 mid**（"回到中枢"的字面语义），不是冻结价。SL = entry ∓ sl_widths×width_at_entry
+冻结（v0.1=2.0，v0.2=1.0）。开盘跳空穿 SL → 按开盘价（taker+滑点）；跳空穿 mid → 按 mid
+（maker）；同根 SL 优先。样本末未平 → 最后收盘 taker，reason=end。
+
+v0.2 日线护栏（guard_enabled）：复用 sox_channel.daily_guard_map（bar_minutes=10），
+日线 close<SMA10 且 5 日漂移<0 锁买档、对称锁卖档；只用已收完日线（day<D），不足
+guard_sma 根中性。护栏只拦新挂单，已有仓按原 TP/SL 走完。
 
 斜率出界只停新挂单，已有仓按原 TP/SL 走完。任一止损后 pause 6h 不开新档。
 总名义帽 = 权益 × 3，超限拒新档。每档风险现金 = 权益 × 0.005（复利，每笔平仓后权益+=pnl）。
@@ -34,6 +38,7 @@ from dataprice.strategy.sox_channel.backtest import (
     _slip,
     parse_time,
 )
+from dataprice.strategy.sox_channel.channel import NEUTRAL_GUARD, daily_guard_map
 from dataprice.strategy.sox_grid.grid import (
     GridPoint,
     cost_guard_ok,
@@ -44,7 +49,7 @@ from dataprice.strategy.sox_grid.grid import (
     segments,
 )
 from dataprice.strategy.sox_grid.params import SoxGridParams, evaluated_params
-from dataprice.timeutil import ensure_aware
+from dataprice.timeutil import UTC, ensure_aware
 
 log = logging.getLogger(__name__)
 
@@ -91,6 +96,7 @@ class SoxGridResult:
     grid_bars: int
     cap_rejects: int
     cost_skips: int
+    guard_blocks: int = 0
 
     @property
     def range_ratio(self) -> float:
@@ -130,6 +136,13 @@ def run_sox_grid(
     if trade_start is not None:
         ensure_aware(trade_start)
     grid = grid_series(candles, length=params.length, slope_max=params.slope_max)
+    guards = (
+        daily_guard_map(
+            candles, bar_minutes=10, sma=params.guard_sma, drift_days=params.guard_drift_days
+        )
+        if params.guard_enabled
+        else {}
+    )
     events = tuple(sorted(funding, key=lambda ev: ev.ts))
     for ev in events:
         ensure_aware(ev.ts)
@@ -142,6 +155,7 @@ def run_sox_grid(
     pause_until: datetime | None = None
     cap_rejects = 0
     cost_skips = 0
+    guard_blocks = 0
     peak = 0
     range_bars = 0
     grid_bars = 0
@@ -219,6 +233,7 @@ def run_sox_grid(
             range_bars += 1
         mid_d = _px(point.mid)
         width_d = _px(point.width)
+        guard = guards.get(bar.open_ts.astimezone(UTC).date(), NEUTRAL_GUARD)
 
         # 开盘跳空：已有仓（bar 开盘前就存在）先于路径处理。SL 优先，按开盘价；穿 mid 按 mid。
         for pos in list(open_positions):
@@ -250,11 +265,15 @@ def run_sox_grid(
                     evts.append((trigger, 0, ("exit", pos, reason)))
             if can_enter_bar:
                 for side in ("buy", "sell"):
+                    blocked = guard.long_blocked if side == "buy" else guard.short_blocked
                     for k in range(1, params.rung_count + 1):
                         if (side, k) in occupied:
                             continue
                         level = rung_level(mid_d, width_d, side, k)
                         if entry_crosses(p0d, p1d, level, side):
+                            if blocked:
+                                guard_blocks += 1  # 护栏只拦新挂单，已有仓不受影响
+                                continue
                             evts.append((level, 1, ("entry", side, k)))
             evts.sort(key=lambda e: (e[0] if not downward else -e[0], e[1]))
             for _price, typ, payload in evts:
@@ -288,6 +307,7 @@ def run_sox_grid(
         grid_bars=grid_bars,
         cap_rejects=cap_rejects,
         cost_skips=cost_skips,
+        guard_blocks=guard_blocks,
     )
 
 

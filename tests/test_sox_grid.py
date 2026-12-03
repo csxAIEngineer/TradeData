@@ -1,12 +1,14 @@
-"""SOX 中枢网格 v0.1 的规则单测。不连接数据库。
+"""SOX 中枢网格 v0.1 语义的规则单测（v01_params 基座）。不连接数据库。
 
 覆盖 doc 验收清单：斜率门边界 / 档位武装与占用 / 路径事件排序（同价出场先于入场、
 开仓段不自平）/ 动态 mid TP / 跳空 / 总名义帽 / pause / 资金费 / 无前视。
-规则测试多用零费用零滑点参数构造干净数字；金样另用锁定参数。
+规则测试多用零费用零滑点参数构造干净数字；这些几何数字按 v0.1（SL2w、无护栏）冻结，
+v0.2 升级后改用 v01_params() 基座保持原语义。v0.2 新规则测试见 test_sox_grid_v02.py。
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -28,14 +30,15 @@ from dataprice.strategy.sox_grid.grid import (
     rung_level,
     segments,
 )
-from dataprice.strategy.sox_grid.params import SoxGridParams, evaluated_params
+from dataprice.strategy.sox_grid.params import SoxGridParams, evaluated_params, v01_params
 from dataprice.timeutil import UTC
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def _zero() -> SoxGridParams:
-    return SoxGridParams(fee_maker=0.0, fee_taker=0.0, slippage_bps=0.0)
+    # v0.1 基座（SL2w、无护栏）：本文件的几何数字全部按 v0.1 冻结。
+    return replace(v01_params(), fee_maker=0.0, fee_taker=0.0, slippage_bps=0.0)
 
 
 def _c(i: int, o: float, h: float, l: float, c: float) -> Candle:

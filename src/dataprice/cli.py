@@ -204,15 +204,23 @@ def main(argv: list[str] | None = None) -> None:
     sox.add_argument("--slippage-bps", type=float, default=None, help="不利滑点基点，默认 2")
     grid = sub.add_parser(
         "sox-grid-backtest",
-        help="用 10m 跑 SOX 中枢网格 v0.1（震荡确认市价网格 + 动态中枢止盈 + 趋势保护）",
+        help="用 10m 跑 SOX 中枢网格 v0.2（震荡确认市价网格 + 动态中枢止盈 + 趋势保护 + 日线护栏）",
         description=(
-            "SOX 中枢网格 v0.1。中枢 SMA20 前移一根，斜率门 |drift| ≤ slope_max×width 确认震荡，"
-            "买 down_1..3 / 卖 up_1..3 市价网格，TP=当根动态 mid（maker），SL=entry∓2×width 冻结。"
+            "SOX 中枢网格。中枢 SMA20 前移一根，斜率门 |drift| ≤ slope_max×width 确认震荡，"
+            "买 down_1..3 / 卖 up_1..3 市价网格，TP=当根动态 mid（maker），SL=entry∓sl_widths×width 冻结。"
+            "v0.2（默认）：SL=1×width + 日线护栏（SMA10+5 日漂移，锁逆势新挂单）；"
+            "v0.1：SL=2×width、无护栏（sox_grid.v01_params() 复现）。"
             "多仓并发账本，每档风险现金权益×0.5%，总名义帽 3x，止损后 6h pause，资金费按 rate×qty×mark。"
-            "参数锁在 sox_grid.evaluated_params()。命令行只覆盖 slope_max/fee/slippage/equity/窗口。"
+            "参数锁在 sox_grid.evaluated_params()。命令行只覆盖 version/slope_max/fee/slippage/equity/窗口。"
         ),
     )
     grid.add_argument("--symbol", default="SOXLUSDT-PERP")
+    grid.add_argument(
+        "--version",
+        choices=("v0.1", "v0.2"),
+        default="v0.2",
+        help="规则版本，默认 v0.2（SL1w+日线护栏）；v0.1 复现旧金样语义（SL2w、无护栏）",
+    )
     grid.add_argument("--start", default="2026-10-01", help="UTC 起始，包含该时刻。YYYY-MM-DD 或 ISO 时间。默认 2026-10-01")
     grid.add_argument("--end", help="UTC 结束，不包含该时刻。默认现在")
     grid.add_argument("--equity", type=float, default=1000.0, help="初始权益，默认 1000")
@@ -555,6 +563,7 @@ def main(argv: list[str] | None = None) -> None:
 
         from dataprice.strategy.sox_grid.backtest import parse_time, run_stored_sox_grid
         from dataprice.strategy.sox_grid.params import evaluated_params as grid_evaluated_params
+        from dataprice.strategy.sox_grid.params import v01_params as grid_v01_params
         from dataprice.strategy.sox_grid.report import format_sox_grid_report
         from dataprice.timeutil import UTC
 
@@ -574,7 +583,8 @@ def main(argv: list[str] | None = None) -> None:
             grid_overrides["fee_taker"] = args.fee_taker
         if args.slippage_bps is not None:
             grid_overrides["slippage_bps"] = args.slippage_bps
-        grid_params = replace(grid_evaluated_params(), **grid_overrides)
+        grid_base = grid_v01_params() if args.version == "v0.1" else grid_evaluated_params()
+        grid_params = replace(grid_base, **grid_overrides)
         try:
             grid_result = run_stored_sox_grid(
                 symbol=args.symbol,

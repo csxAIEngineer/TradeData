@@ -1,4 +1,8 @@
-"""锁定参数（evaluated_params）下的逐笔金样。不连接数据库。
+"""v0.1 锁定参数（v01_params()）下的逐笔金样。不连接数据库。
+
+v0.2 升级后 evaluated_params() 已是 v0.2 默认；本金样改用 v01_params() 预设构造，
+冻结值一字不动——v0.1 语义（SL2w、无日线护栏）必须始终可复现。v0.2 金样另见
+tests/test_sox_grid_golden_v02.py。
 
 合成 10m 序列（固定种子）覆盖：range 震荡（平台+周期性 dip/rally 触发多档网格）、
 up/down 趋势（斜率门停新单）、V 型回归（跳空止损）、止损/止盈/收尾三种出场、非零资金费。
@@ -15,7 +19,7 @@ from decimal import Decimal
 
 from dataprice.strategy.candles import Candle
 from dataprice.strategy.sox_grid.backtest import FundingEvent, run_sox_grid
-from dataprice.strategy.sox_grid.params import evaluated_params
+from dataprice.strategy.sox_grid.params import v01_params
 from dataprice.timeutil import UTC
 
 GOLDEN_BARS = 2400
@@ -296,7 +300,7 @@ def _freeze(trades) -> list[tuple]:
 def _run():
     bars = _golden_bars()
     return run_sox_grid(
-        bars, evaluated_params(), funding=_golden_funding(bars), trade_start=bars[60].open_ts
+        bars, v01_params(), funding=_golden_funding(bars), trade_start=bars[60].open_ts
     )
 
 

@@ -1,4 +1,4 @@
-"""SOX 中枢网格 v0.1 的文字结果与 slope_max 扫描表。"""
+"""SOX 中枢网格（v0.1/v0.2）的文字结果与 slope_max 扫描表。"""
 
 from __future__ import annotations
 
@@ -35,8 +35,16 @@ def format_sox_grid_report(
     side_text = "，".join(f"{name} {n}" for name, n in sorted(sides.items())) or "没有成交"
     rung_text = "，".join(f"{name} {n}" for name, n in sorted(rungs.items())) or "没有成交"
 
+    if params.guard_enabled:
+        guard_text = (
+            f"日线护栏 SMA{params.guard_sma} + {params.guard_drift_days} 日漂移（10m 合成日线，只用已收完日线 day<D，"
+            f"不足 {params.guard_sma} 根中性）：close<SMA 且漂移<0 锁买档，对称锁卖档；只拦新挂单，已有仓按原 TP/SL 走完。"
+        )
+    else:
+        guard_text = "日线护栏：关闭（v0.1 语义）。"
     lines = [
-        "SOX 中枢网格 v0.1：震荡确认后市价网格，回到动态中枢平，趋势保护（斜率门+pause+名义帽）。",
+        f"SOX 中枢网格 {params.version}：震荡确认后市价网格，回到动态中枢平，趋势保护（斜率门+pause+名义帽"
+        + ("+日线护栏）。" if params.guard_enabled else "）。"),
         (
             f"中枢 mid/width = SMA{params.length} 前移一根；斜率门 |drift| ≤ {params.slope_max:g}×width"
             f"（drift = mid[t] − mid[t−{params.length}]）。出界只停新挂单，已有仓按原 TP/SL 走完。"
@@ -46,6 +54,7 @@ def format_sox_grid_report(
             f"平仓后重新武装。TP = 当根动态 mid（maker），SL = entry ∓ {params.sl_widths:g}×width_at_entry（冻结，taker+滑点）。"
             f"成本护栏：档位到 mid 距离 ≥ {params.cost_multiple:g}×(maker+maker)×entry。"
         ),
+        guard_text,
         (
             f"风险：每档风险现金 = 权益 × {params.risk_fraction:g}（复利），总名义帽 = 权益 × {params.max_leverage:g}（超限拒新档）。"
             f"止损后 {params.pause_hours}h 不开新档。资金费持仓期间按 rate×qty×mark 计。"
@@ -56,7 +65,8 @@ def format_sox_grid_report(
         ),
         (
             f"{freq} {result.bars} 根，{result.first_open:%Y-%m-%d %H:%M} → {result.last_open:%Y-%m-%d %H:%M}。"
-            f"平仓 {count}，总名义帽拒绝 {result.cap_rejects}，成本护栏跳过 {result.cost_skips}。出场：{reason_text}。"
+            f"平仓 {count}，总名义帽拒绝 {result.cap_rejects}，成本护栏跳过 {result.cost_skips}，"
+            f"日线护栏拦截 {result.guard_blocks}。出场：{reason_text}。"
         ),
         "",
         "| 笔数 | 胜率 | 净盈亏 | 平均R | 期末权益 | 收益率 | 最大回撤 |",
