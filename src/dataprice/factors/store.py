@@ -94,25 +94,25 @@ class FactorStore:
         symbol = require_name(symbol, "symbol")
         panel = validate_panel(frame)
         lib = self._library(library)
-        lib.write(
+        item = lib.write(
             symbol,
             panel,
             metadata=_metadata(layout, symbol),
             prune_previous_versions=False,
         )
-        return _version(lib, symbol)
+        return int(item.version)
 
     def _append(self, library: str, symbol: str, frame: pd.DataFrame, layout: str) -> int:
         symbol = require_name(symbol, "symbol")
         panel = validate_panel(frame)
         lib = self._library(library)
-        lib.append(
+        item = lib.append(
             symbol,
             panel,
             metadata=_metadata(layout, symbol),
             prune_previous_versions=False,
         )
-        return _version(lib, symbol)
+        return int(item.version)
 
     def _read(
         self,
@@ -161,11 +161,11 @@ def _metadata(layout: str, symbol: str) -> dict[str, str | int]:
     return {"layout": layout, "symbol": symbol, "written_at_ns": clock_ns()}
 
 
-def _version(lib, symbol: str) -> int:
-    item = lib.read_metadata(symbol)
-    return int(item.version)
-
-
 def _missing(exc: Exception) -> bool:
+    # 延迟导入，保持模块加载不触发 arcticdb 初始化。
+    from arcticdb.exceptions import NoDataFoundException, NoSuchVersionException
+
+    if isinstance(exc, (NoDataFoundException, NoSuchVersionException)):
+        return True
     name = type(exc).__name__
     return "NoData" in name or "NoSuch" in name or "Unbound" in name

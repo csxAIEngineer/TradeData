@@ -1,28 +1,33 @@
-"""ICT + SMC + 流动性。信号不读数据库；回测行情来自 ``market.bars``。"""
+"""策略。信号不读数据库，回测行情来自 ``market.bars``。
 
-from dataprice.strategy.backtest import BacktestResult, format_report, run_backtest, simulate
-from dataprice.strategy.signals import (
-    Signal,
-    SignalBook,
-    StrategyParams,
-    evaluated_params,
-    flow_params,
-    generate_signals,
-    regime_params,
-    trend_regime_params,
+TPO 价值区加当日 VWAP 收回仍是 ``dataprice backtest``。
+一击必杀是 ``dataprice.strategy.sniper``，走 ``dataprice sniper-backtest``。
+"""
+
+from dataprice.strategy.sniper import (
+    SniperParams,
+    SniperResult,
+    format_sniper_report,
+    run_sniper,
+    sniper_params,
 )
+from dataprice.strategy.tpo_vwap import (
+    TpoVwapParams,
+    TpoVwapResult,
+    format_tpo_vwap_report,
+    run_tpo_vwap,
+)
+from dataprice.strategy.tpo_vwap import evaluated_params as tpo_vwap_params
 
 __all__ = [
-    "BacktestResult",
-    "Signal",
-    "SignalBook",
-    "StrategyParams",
-    "evaluated_params",
-    "flow_params",
-    "regime_params",
-    "format_report",
-    "generate_signals",
-    "run_backtest",
-    "trend_regime_params",
-    "simulate",
+    "SniperParams",
+    "SniperResult",
+    "TpoVwapParams",
+    "TpoVwapResult",
+    "format_sniper_report",
+    "format_tpo_vwap_report",
+    "run_sniper",
+    "run_tpo_vwap",
+    "sniper_params",
+    "tpo_vwap_params",
 ]

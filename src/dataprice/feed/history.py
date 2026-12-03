@@ -29,7 +29,7 @@ from dataprice.feed.okx_candles import (
     parse_okx_candle_payload,
 )
 from dataprice.market.repo import MarketRepository, market_session
-from dataprice.timeutil import UTC, ensure_aware
+from dataprice.timeutil import UTC, ensure_aware, to_ns
 
 log = logging.getLogger(__name__)
 
@@ -51,7 +51,7 @@ def backfill(
     settings: Settings | None = None,
     repo: MarketRepository | None = None,
     get_json: GetJson | None = None,
-    sleep_s: float = 0.08,
+    sleep_s: float = 0.11,
 ) -> dict[str, int]:
     """拉取并写入。返回每个周期写入的根数。"""
     symbol = require_name(symbol, "标的")
@@ -94,7 +94,7 @@ def fetch_okx_bars(
     end: datetime,
     *,
     get_json: GetJson,
-    sleep_s: float = 0.08,
+    sleep_s: float = 0.11,
     received_at: datetime | None = None,
 ) -> list[Bar]:
     """按时间升序返回 ``[start, end)`` 内已完成的 K 线。"""
@@ -104,8 +104,8 @@ def fetch_okx_bars(
         raise ValueError("end 必须晚于 start")
     received_at = ensure_aware(received_at or end)
     bar = okx_bar(freq)
-    start_ms = int(start.timestamp() * 1000)
-    end_ms = int(end.timestamp() * 1000)
+    start_ms = to_ns(start) // 1_000_000
+    end_ms = to_ns(end) // 1_000_000
     rows = _paginate(
         OKX_CANDLES_URL,
         symbol=symbol,
@@ -140,7 +140,7 @@ def fetch_okx_bars(
 
 
 def default_get_json(url: str, *, attempts: int = 6, timeout: float = 20.0) -> dict:
-    """GET JSON。限流和短暂网络错误会退避重试。"""
+    """GET JSON。404 和其它 HTTP 错误立即抛；限流和短暂网络错误退避重试。"""
     headers = {"User-Agent": "dataprice/0.1", "Accept": "application/json"}
     last: Exception | None = None
     for attempt in range(attempts):
@@ -148,6 +148,21 @@ def default_get_json(url: str, *, attempts: int = 6, timeout: float = 20.0) -> d
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            # HTTPError 是 URLError 子类，必须先于 URLError 捕获。
+            if exc.code not in (429, 500, 502, 503, 504):
+                raise
+            last = exc
+            delay = min(2**attempt, 16)
+            if exc.code == 429:
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                if retry_after is not None:
+                    try:
+                        delay = min(max(float(retry_after), 0.0), 60.0)
+                    except (TypeError, ValueError):
+                        pass
+            time.sleep(delay)
+            continue
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             last = exc
             time.sleep(min(2**attempt, 16))
