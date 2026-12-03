@@ -1,10 +1,12 @@
-"""SOX 做多马丁网格的文字结果与扫描表（v0.1/v0.2 tp×杠杆 / v0.3 凯利预算层）。
+"""SOX 做多马丁网格的文字结果与扫描表（v0.1/v0.2 tp×杠杆 / v0.3 凯利预算层 / v0.4 利润优化）。
 
 马丁专用口径：**必须同时报已实现曲线和标记曲线**。已实现只平盈利单，永远漂亮；
 标记含浮亏，是真实风险。两条曲线的差就是马丁的幻觉来源。
 v0.2 报告标注版本 + 锚定价 P0 + 固定档位表（价格/预留预算/qty/TP）。
 v0.3 加凯利预算曲线关键点、f_used 末值、凯利归零次数、budget_rejects、derisk 次数/
 已实现亏损、标记 Calmar（年化收益/标记最大回撤，按 10m bar 数年化）。
+v0.4 报告 guard 门/ATR TP/放宽冷启动/reanchor 口径；``format_martin_v04_scan``
+加单笔均利/预算max/门拒列（W1-W5 观察）。
 """
 
 from __future__ import annotations
@@ -15,7 +17,12 @@ from typing import Sequence
 from dataprice.contracts import QTY_QUANT, q_cash
 from dataprice.strategy.sox_martin.backtest import SoxMartinResult
 from dataprice.strategy.sox_martin.grid import tp_price
-from dataprice.strategy.sox_martin.params import SoxMartinParams, evaluated_params
+from dataprice.strategy.sox_martin.params import (
+    GUARD_DRIFT_DAYS,
+    GUARD_SMA,
+    SoxMartinParams,
+    evaluated_params,
+)
 
 # 10m bar 年化：365×24×6 = 52560 根/年。
 BARS_PER_YEAR = 365 * 24 * 6
@@ -78,17 +85,39 @@ def format_sox_martin_report(
 
     if params.range_mode == "full":
         p0_text = f"{result.anchor_price:.6f}" if result.anchor_price is not None else "未锚定"
+        anchor_note = (
+            f"reanchor=True：空仓+门健康+收盘>锚时锚上移重建梯（重锚 {result.reanchors} 次，"
+            f"凯利样本/预算延续）"
+            if params.reanchor
+            else "固定不重锚"
+        )
+        gate_note = {
+            "none": "无斜率门、无日线护栏、无 pause。",
+            "ema": f"ema 门：EMA{params.ema_fast}≥EMA{params.ema_slow} 且 close≥EMA{params.ema_slow} 才许新档。",
+            "guard": (
+                f"guard 门：日线 close<SMA{GUARD_SMA} 且 {GUARD_DRIFT_DAYS} 日漂移<0 锁全部新档"
+                f"（只用已收完日线，不足 {GUARD_SMA} 根中性放行；拒 {result.gate_rejects}）。"
+            ),
+        }[params.gate_mode]
         anchor_text = (
-            f"锚定 P0 = {p0_text}（交易窗口第一根 bar 收盘，固定不重锚）；"
+            f"锚定 P0 = {p0_text}（交易窗口第一根 bar 收盘，{anchor_note}）；"
             f"档位 down_1..down_{params.rung_count} = P0 × ladder_fractions"
             f"（{'/'.join(f'{f:g}' for f in params.ladder_fractions)}），覆盖 0→P0 全范围，"
             f"顶档=P0 开局即成交，不随 mid/width 滚动。路径下穿 maker 买入，每档一笔，"
-            f"TP 后同档位价重新武装，新下穿再进（做T循环）。无斜率门、无日线护栏、无 pause。"
+            f"TP 后同档位价重新武装，新下穿再进（做T循环）。{gate_note}"
         )
-        tp_text = (
-            f"TP = entry × (1 + {params.tp_pct:g})（冻结，maker）；开盘跳空穿 TP 按 TP 价。"
-            f"成本护栏：TP 距离 ≥ {params.cost_multiple:g}×(maker+maker)×entry。"
-        )
+        if params.tp_mode == "atr":
+            tp_text = (
+                f"TP = entry + max({params.tp_pct:g}×entry, ATR14_at_entry×{params.atr_tp_mult:g})"
+                f"（ATR 价格单位，10m TR Wilder 递推，进场用前一根收盘后的 ATR，冻结于成交，maker；"
+                f"ATR 未就绪回退 pct 距离）；开盘跳空穿 TP 按 TP 价。"
+                f"成本护栏：TP 距离 ≥ {params.cost_multiple:g}×(maker+maker)×entry。"
+            )
+        else:
+            tp_text = (
+                f"TP = entry × (1 + {params.tp_pct:g})（冻结，maker）；开盘跳空穿 TP 按 TP 价。"
+                f"成本护栏：TP 距离 ≥ {params.cost_multiple:g}×(maker+maker)×entry。"
+            )
         if params.kelly_enabled:
             size_text = (
                 f"尺寸（凯利开启）：每档名义 = min(当前凯利预算 × 权重/{params.rung_count}, 固定预留 "
@@ -126,6 +155,11 @@ def format_sox_martin_report(
             if params.kelly_enabled
             else "固定档位表（预留预算锚定时固定）："
         )
+        if params.tp_mode == "atr":
+            table_title = (
+                table_title.rstrip("：")
+                + "。TP 列为 pct 下限；实际 TP = entry + max(pct×entry, ATR14_at_entry×mult)，冻结于成交："
+            )
         rung_table = [
             "",
             table_title,
@@ -199,10 +233,18 @@ def _kelly_block(result: SoxMartinResult, params: SoxMartinParams) -> list[str]:
     opt = []
     if params.weight_decay != 1.0:
         opt.append(f"weight_decay={params.weight_decay:g}（顶档最大深档衰减）")
-    if params.gate_mode != "none":
-        opt.append(f"gate_mode={params.gate_mode}（EMA{params.ema_fast}≥EMA{params.ema_slow} 且 close≥EMA{params.ema_slow}，拒 {result.gate_rejects}）")
+    if params.gate_mode == "ema":
+        opt.append(f"gate_mode=ema（EMA{params.ema_fast}≥EMA{params.ema_slow} 且 close≥EMA{params.ema_slow}，拒 {result.gate_rejects}）")
+    elif params.gate_mode == "guard":
+        opt.append(
+            f"gate_mode=guard（日线 close<SMA{GUARD_SMA} 且 {GUARD_DRIFT_DAYS} 日漂移<0 锁新档，"
+            f"只用已收完日线，拒 {result.gate_rejects}）"
+        )
+    if params.tp_mode == "atr":
+        opt.append(f"tp_mode=atr（TP距离=max(pct×entry, ATR14×{params.atr_tp_mult:g})，冻结于成交）")
     if params.reanchor:
-        opt.append(f"reanchor=True（重锚 {result.reanchors} 次）")
+        health = "护栏未锁" if params.gate_mode == "guard" else "趋势健康"
+        opt.append(f"reanchor=True（空仓+{health}锚上移，重锚 {result.reanchors} 次）")
     opt_text = "；可选层：" + "，".join(opt) if opt else "；可选层：默认（等权/无门/不重锚）"
     lines = [
         "",
@@ -304,6 +346,35 @@ def format_martin_kelly_scan(rows: Sequence[dict]) -> str:
     return "\n".join(lines)
 
 
+def format_martin_v04_scan(rows: Sequence[dict]) -> str:
+    """v0.4 变体对照表（契约 v0.4 扫描列：W1-W5 观察）。
+
+    rows 每项：window/variant/realized_ret/mark_ret/mark_dd/trades/win_rate/
+    avg_profit（TP 单笔均利，Decimal）/budget_max（Decimal）/kelly_zero/
+    derisk_loss（Decimal，可 None）/gate_rejects。买入持有对照行 trades=None → "—"。
+    """
+    lines = [
+        "| 窗口 | 变体 | 已实现收益 | 标记收益 | 标记回撤 | 笔数 | 胜率 | 单笔均利 | 预算max | 归零次数 | derisk亏损 | 门拒次数 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in rows:
+        if r.get("trades") is None:  # 买入持有对照
+            lines.append(
+                f"| {r['window']} | {r['variant']} | {r['realized_ret']:+.2%} | {r['mark_ret']:+.2%} | "
+                f"— | — | — | — | — | — | — | — |"
+            )
+            continue
+        dl = r.get("derisk_loss")
+        dl_text = _signed(q_cash(Decimal(str(dl)))) if dl is not None else "—"
+        lines.append(
+            f"| {r['window']} | {r['variant']} | {r['realized_ret']:+.2%} | {r['mark_ret']:+.2%} | "
+            f"{r['mark_dd']:.2%} | {r['trades']} | {r['win_rate']:.1%} | "
+            f"{_signed(q_cash(Decimal(str(r['avg_profit']))))} | {Decimal(str(r['budget_max'])):.2f} | "
+            f"{r['kelly_zero']} | {dl_text} | {r['gate_rejects']} |"
+        )
+    return "\n".join(lines)
+
+
 def _max_drawdown(curve: Sequence[Decimal]) -> float:
     """权益曲线峰谷最大回撤，占峰值的比例。已实现/标记两条曲线各自计算。"""
     if not curve:
@@ -327,4 +398,10 @@ def _signed(value: Decimal) -> str:
     return text
 
 
-__all__ = ["format_martin_kelly_scan", "format_martin_scan", "format_sox_martin_report", "mark_calmar"]
+__all__ = [
+    "format_martin_kelly_scan",
+    "format_martin_scan",
+    "format_martin_v04_scan",
+    "format_sox_martin_report",
+    "mark_calmar",
+]

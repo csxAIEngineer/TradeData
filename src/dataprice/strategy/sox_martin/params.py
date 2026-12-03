@@ -1,6 +1,20 @@
-"""SOX 做多马丁网格的锁死参数（当前 v0.3 凯利资金预算层）。
+"""SOX 做多马丁网格的锁死参数（当前 v0.4 利润优化层）。
 
 设计契约见 doc/sox_martin_v0.md。只做多、每单独立 TP、全仓强平建模。
+
+v0.4（针对 v0.3+ema 量化缺点 W1-W5 的四项改动，保留 v0.3 架构与凯利层）：
+1. gate_mode="guard"：复用 sox_channel.daily_guard_map(bar_minutes=10, sma=10,
+   drift_days=5)——日线 close<SMA10 且 5 日漂移<0 锁全部新档（只做多）；只用已收完
+   日线（day<D），不足 10 根中性放行。替代 EMA10m 门（只挡崩溃，放行震荡）。
+2. 凯利冷启动放宽：warmup_pct=0.30、min_samples=10、kelly_fraction=0.50
+   （v0.3 预设保留 0.10/30/0.25）；confidence=min(1,n/(2×min_samples)) 随 min_samples 联动。
+3. tp_mode="atr"：TP_distance = max(tp_pct×entry, ATR14_at_entry×atr_tp_mult)，
+   ATR 是价格单位（不再乘 entry）；ATR14 用 10m TR Wilder 递推，进场用**前一根**收盘后
+   的 ATR（无前视），冻结于成交；ATR 未就绪（<14 根）回退 pct 距离。tp_mode="pct" 保留
+   v0.3 行为。
+4. reanchor 扩展：guard 模式下空仓+护栏未锁+收盘>锚即可锚上移重建梯（原要求 EMA
+   健康）；凯利样本/预算/采样节奏延续不重置。
+``v03_params()``/``v02_params()``/``v01_params()`` 预设完整复现旧版。
 
 v0.3（凯利预算层 + 风控减仓层，参考 FMZ 文章）：v0.2 全范围预留梯（档价/TP/做T循环/
 预留帽）保留，上面加凯利层——每 144 根 bar 采样标记权益（含浮亏）→ unit_r 序列 →
@@ -42,17 +56,23 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-SOX_MARTIN_VERSION = "v0.3"
-SOX_MARTIN_VERSIONS = ("v0.1", "v0.2", "v0.3")
+SOX_MARTIN_VERSION = "v0.4"
+SOX_MARTIN_VERSIONS = ("v0.1", "v0.2", "v0.3", "v0.4")
 RANGE_MODES = ("channel", "full")
-GATE_MODES = ("none", "ema")
+GATE_MODES = ("none", "ema", "guard")
+TP_MODES = ("pct", "atr")
 DEFAULT_LADDER_FRACTIONS = (0.2, 0.4, 0.6, 0.8, 1.0)
+# v0.4 guard 门锁死口径（契约）：复用 sox_channel.daily_guard_map 的默认参数。
+GUARD_SMA = 10
+GUARD_DRIFT_DAYS = 5
+# v0.4 ATR TP 锁死口径：ATR14（10m TR，Wilder 递推）。
+ATR_PERIOD = 14
 
 
 @dataclass(frozen=True)
 class SoxMartinParams:
-    """全部数字。``evaluated_params`` 返回 v0.3 默认值（凯利开启）；
-    ``v02_params``/``v01_params`` 预设完整复现旧版（凯利关闭）。"""
+    """全部数字。``evaluated_params`` 返回 v0.4 默认值（guard 门 + ATR TP + 放宽冷启动
+    + reanchor）；``v03_params``/``v02_params``/``v01_params`` 预设完整复现旧版。"""
 
     length: int = 20
     rung_count: int = 5
@@ -72,17 +92,20 @@ class SoxMartinParams:
     # --- v0.3 凯利资金预算层（kelly_enabled=False 时全部旁路，v0.2 语义一字不动） ---
     kelly_enabled: bool = True
     sample_interval_bars: int = 144  # 10m×144 = 每日采样标记权益
-    kelly_fraction: float = 0.25  # 四分之一凯利
+    kelly_fraction: float = 0.50  # v0.4 放宽：半凯利（v0.3 预设 0.25）
     max_strategy_pct: float = 0.5  # f_used 上限（整套策略最多半个权益）
-    min_samples: int = 30  # 暖机阈值；confidence = min(1, n/(2×min_samples))
-    warmup_pct: float = 0.10  # n < min_samples 时预算 = 参考权益×warmup_pct
+    min_samples: int = 10  # v0.4 放宽暖机阈值（v0.3 预设 30）；confidence=min(1,n/(2×min_samples))
+    warmup_pct: float = 0.30  # v0.4 放宽（v0.3 预设 0.10）；n<min_samples 预算=参考权益×warmup_pct
     rebalance_buffer: float = 0.10  # 名义 > 预算×(1+buffer) 才减仓（防噪声换手）
-    # --- v0.3 可选层（默认值保留 v0.2 行为） ---
+    # --- v0.3 可选层 / v0.4 默认开启 ---
     weight_decay: float = 1.0  # 1.0=等权；0.85=文章衰减权重（顶档最大深档递减，归一化均值1）
-    gate_mode: str = "none"  # "none"=纯马丁；"ema"=EMA20≥EMA50 且 close≥EMA50 才许新档
-    reanchor: bool = False  # True=空仓+趋势健康时锚上移现价重建梯（预算/凯利样本延续）
+    gate_mode: str = "guard"  # v0.4 默认日线护栏门；"none"=纯马丁；"ema"=EMA20≥EMA50 且 close≥EMA50
+    reanchor: bool = True  # v0.4 默认开：空仓+门健康（guard=未锁/ema=趋势健康）锚上移重建梯
     ema_fast: int = 20
     ema_slow: int = 50
+    # --- v0.4 ATR TP（tp_mode="pct" 保留 v0.3 行为；channel 模式忽略 tp_mode） ---
+    tp_mode: str = "atr"  # "pct"=entry×(1+tp_pct)；"atr"=entry+max(tp_pct×entry, ATR14×atr_tp_mult)
+    atr_tp_mult: float = 1.0  # ATR（价格单位）倍数
 
     def __post_init__(self) -> None:
         if self.length < 1:
@@ -136,29 +159,54 @@ class SoxMartinParams:
             raise ValueError(f"gate_mode 只能是 {GATE_MODES}")
         if self.ema_fast < 1 or self.ema_slow < 1:
             raise ValueError("ema_fast/ema_slow 至少为 1")
+        if self.tp_mode not in TP_MODES:
+            raise ValueError(f"tp_mode 只能是 {TP_MODES}")
+        if self.atr_tp_mult <= 0:
+            raise ValueError("atr_tp_mult 必须为正")
 
 
 def evaluated_params(**overrides: Any) -> SoxMartinParams:
-    """锁死的 v0.3 默认：v0.2 全范围预留梯 + 凯利预算层（开启）+ derisk 减仓层。
+    """锁死的 v0.4 默认：v0.3 架构（全范围预留梯 + 凯利预算层 + derisk）保留，四项改动：
 
-    网格层沿用 v0.2（P0 锚定、档价 P0×fractions、TP=entry×(1+0.05)、做T循环、
-    预留帽=初始权益×1.0）。凯利层：每 144 根采样标记权益 → unit_r → 经验凯利
-    （f∈[0,1] 步长 0.01）→ f_used=min(0.5, f_raw×0.25×min(1,n/60))；
-    n<30 暖机预算=初始权益×0.10。凯利开启时每档名义=min(预算×权重/5, 固定预留)，
-    进场门 已有+新档 ≤ min(预算, 预留帽)；采样点名义>预算×1.10 → deepest-first
-    taker+滑点减仓（derisk）。可选层默认关闭：weight_decay=1.0 等权、gate_mode=none、
-    reanchor=False。强平/资金费/双曲线/末库存沿用 v0.2。
+    1. gate_mode="guard"：日线护栏（close<SMA10 且 5 日漂移<0 锁全部新档；只用已收完
+       日线，不足 10 根中性放行）替代 EMA10m 门。
+    2. 冷启动放宽：warmup_pct=0.30、min_samples=10、kelly_fraction=0.50；
+       f_used=min(0.5, f_raw×0.5×min(1,n/20))，n<10 暖机预算=初始权益×0.30。
+    3. tp_mode="atr"：TP_distance=max(tp_pct×entry, ATR14_at_entry×atr_tp_mult)，
+       ATR14 Wilder 递推（10m TR），进场用前一根收盘后的 ATR，冻结于成交。
+    4. reanchor=True：空仓+护栏未锁+收盘>锚 → 锚上移重建梯（凯利样本/预算延续）。
+    凯利层语义不变（预算审批者）：每档名义=min(预算×权重/5, 固定预留)，进场门
+    已有+新档 ≤ min(预算, 预留帽)；采样点名义>预算×1.10 → deepest-first derisk。
     """
     return SoxMartinParams(**overrides)
+
+
+# v0.3 锁死值（预设复现旧金样；v0.4 数据类默认已放宽）。
+_V03_LOCKED = dict(
+    gate_mode="none", tp_mode="pct", reanchor=False,
+    warmup_pct=0.10, min_samples=30, kelly_fraction=0.25,
+)
+
+
+def v03_params(**overrides: Any) -> SoxMartinParams:
+    """v0.3 预设：凯利预算层 + derisk，冷启动 0.10/30/0.25、无门、pct TP、不重锚。
+
+    v0.3 金样与 v0.3 单测用它构造，冻结值一字不动。
+    """
+    base = dict(version="v0.3", **_V03_LOCKED)
+    base.update(overrides)
+    return SoxMartinParams(**base)
 
 
 def v02_params(**overrides: Any) -> SoxMartinParams:
     """v0.2 预设：全范围预留网格，**凯利关闭**，完整复现旧金样。
 
     固定预留预算（初始权益×lev/5 锚定时固定）+ 预留保证帽，无凯利门/无 derisk/
-    无 ema 门/无重锚/等权。v0.2 金样与旧单测用它构造，冻结值一字不动。
+    无门/无重锚/pct TP/等权。v0.2 金样与旧单测用它构造，冻结值一字不动。
     """
-    return SoxMartinParams(version="v0.2", kelly_enabled=False, **overrides)
+    base = dict(version="v0.2", kelly_enabled=False, **_V03_LOCKED)
+    base.update(overrides)
+    return SoxMartinParams(**base)
 
 
 def v01_params(**overrides: Any) -> SoxMartinParams:
@@ -167,17 +215,24 @@ def v01_params(**overrides: Any) -> SoxMartinParams:
     每档名义 = 当前权益×lev/5×归一化马丁权重（复利）；TP = entry + tp_widths×width_at_entry。
     v0.1 金样与旧单测用它构造，冻结值一字不动。
     """
-    return SoxMartinParams(range_mode="channel", version="v0.1", kelly_enabled=False, **overrides)
+    base = dict(range_mode="channel", version="v0.1", kelly_enabled=False, **_V03_LOCKED)
+    base.update(overrides)
+    return SoxMartinParams(**base)
 
 
 __all__ = [
+    "ATR_PERIOD",
     "DEFAULT_LADDER_FRACTIONS",
     "GATE_MODES",
+    "GUARD_DRIFT_DAYS",
+    "GUARD_SMA",
     "RANGE_MODES",
     "SOX_MARTIN_VERSION",
     "SOX_MARTIN_VERSIONS",
+    "TP_MODES",
     "SoxMartinParams",
     "evaluated_params",
     "v01_params",
     "v02_params",
+    "v03_params",
 ]

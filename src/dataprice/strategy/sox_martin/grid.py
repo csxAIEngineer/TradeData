@@ -19,6 +19,10 @@ full: entry×tp_pct）≥ cost_multiple×(maker+maker)×entry，不满足该档�
 v0.3 新增：``rung_weights``/``budget_rung_notionals``（凯利预算按权重拆到各档，
 weight_decay<1 顶档最大深档递减）；``ema_update``/``trend_healthy``（可选 ema 门与
 reanchor 的趋势健康判定，递推只用 ≤t 收盘）。
+
+v0.4 新增：``true_range``/``atr_update``（ATR14 Wilder 递推，tp_mode="atr" 的
+TP_distance = max(tp_pct×entry, ATR14_at_entry×atr_tp_mult)，ATR 是价格单位，
+进场用前一根收盘后的 ATR，冻结于成交）。guard 门直接复用 sox_channel.daily_guard_map。
 """
 
 from __future__ import annotations
@@ -131,6 +135,34 @@ def ema_update(prev: float | None, close: float, period: int) -> float:
     return alpha * close + (1.0 - alpha) * prev
 
 
+def true_range(high: float, low: float, prev_close: float | None) -> float:
+    """TR = max(H−L, |H−C_prev|, |L−C_prev|)；首根无前收盘 → H−L。只用 ≤t 数据。"""
+    if prev_close is None:
+        return high - low
+    return max(high - low, abs(high - prev_close), abs(low - prev_close))
+
+
+def atr_update(
+    prev_atr: float | None, seed_sum: float, seen: int, tr: float, period: int
+) -> tuple[float | None, float]:
+    """Wilder ATR 递推（v0.4 tp_mode="atr"，契约注明 Wilder 口径）。
+
+    seen = 已见 TR 根数（不含当前）。返回 (新 ATR, 新种子和)：
+    - seen+1 < period：ATR=None（未就绪），种子和累加；
+    - seen+1 == period：首根 ATR = 前 period 根 TR 简单均值（Wilder 种子）；
+    - 之后：ATR = (prev×(period−1) + TR)/period。
+    引擎在 bar 收盘后递推；bar t 的进场用 t−1 收盘后的 ATR（无前视），冻结于成交。
+    """
+    if period < 1:
+        raise ValueError("ATR 周期至少为 1")
+    seen += 1
+    if seen < period:
+        return None, seed_sum + tr
+    if seen == period or prev_atr is None:
+        return (seed_sum + tr) / period, seed_sum + tr
+    return (prev_atr * (period - 1) + tr) / period, seed_sum
+
+
 def trend_healthy(
     ema_fast: float | None,
     ema_slow: float | None,
@@ -162,6 +194,7 @@ def tp_price(entry: Decimal, tp_dist: Decimal) -> Decimal:
 __all__ = [
     "ChannelPoint",
     "anchored_rungs",
+    "atr_update",
     "budget_rung_notionals",
     "buy_rung",
     "channel_series",
@@ -174,4 +207,5 @@ __all__ = [
     "tp_cost_guard_ok",
     "tp_price",
     "trend_healthy",
+    "true_range",
 ]

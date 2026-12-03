@@ -60,6 +60,23 @@ v0.3（kelly_enabled=True）差量：v0.2 网格层（档价/TP/做T循环/预�
 - reanchor=True：bar 收盘空仓 + 趋势健康（当根收盘 EMA）+ 收盘 > 当前锚 → 锚上移
   现价重建梯（只上移），预算/凯利样本延续，计 reanchors。
 - 强平检查仍在采样/减仓之前（真实风险边界不变）；强平终止则不再采样。
+
+v0.4（契约 v0.4 章节，四项改动，v0.3 架构与凯利层语义不变）：
+- gate_mode="guard"：复用 sox_channel.daily_guard_map(candles, bar_minutes=10,
+  sma=10, drift_days=5)——会话日 D 只看 day<D 的已收完日线，close<SMA10 且 5 日漂移<0
+  → long_blocked 锁全部新档（只做多）；不足 10 根已收完日线中性放行。拒档计 gate_rejects。
+- 冷启动放宽（参数默认）：warmup_pct=0.30、min_samples=10、kelly_fraction=0.50；
+  confidence=min(1,n/(2×min_samples)) 随 min_samples 联动（kelly.py 已参数化）。
+- tp_mode="atr"（full 模式）：TP_distance = max(tp_pct×entry, ATR14_at_entry×atr_tp_mult)。
+  ATR 是**价格单位**（不乘 entry）；ATR14 用 10m TR **Wilder 递推**（前 14 根简单均值
+  种子，之后 (prev×13+TR)/14），bar 收盘后递推，bar t 进场用 t−1 收盘后的 ATR（无前视），
+  **冻结于成交**（后续 ATR 不改已成交目标）。ATR 未就绪（<14 根）回退 pct 距离。
+  tp_mode="pct" 保留 v0.3 行为；channel 模式忽略 tp_mode（width TP 一字不动）。
+- reanchor 扩展：guard 模式下空仓 + 护栏未锁 + 收盘>锚即可锚上移重建梯（不再要求
+  EMA 健康）；none/ema 模式仍要求 EMA 健康。凯利样本/预算/采样节奏延续不重置。
+- 工程修正（v0.4，适用所有模式）：重锚只在交易窗口内（index ≥ anchor_index）——
+  暖机段收盘不得对比未来 P0（原 v0.3 reanchor 在暖机趋势健康时会在交易开始前重锚，
+  属前视；v0.3 金样 reanchor=False 不受影响，冻结值原样通过）。
 """
 
 from __future__ import annotations
@@ -81,8 +98,10 @@ from dataprice.strategy.sox_channel.backtest import (
     _slip,
     parse_time,
 )
+from dataprice.strategy.sox_channel.channel import NEUTRAL_GUARD, daily_guard_map
 from dataprice.strategy.sox_martin.grid import (
     anchored_rungs,
+    atr_update,
     buy_rung,
     channel_series,
     ema_update,
@@ -94,6 +113,7 @@ from dataprice.strategy.sox_martin.grid import (
     tp_cost_guard_ok,
     tp_price,
     trend_healthy,
+    true_range,
 )
 from dataprice.strategy.sox_martin.kelly import (
     empirical_kelly,
@@ -101,8 +121,14 @@ from dataprice.strategy.sox_martin.kelly import (
     kelly_f_used,
     unit_r_sample,
 )
-from dataprice.strategy.sox_martin.params import SoxMartinParams, evaluated_params
-from dataprice.timeutil import ensure_aware
+from dataprice.strategy.sox_martin.params import (
+    ATR_PERIOD,
+    GUARD_DRIFT_DAYS,
+    GUARD_SMA,
+    SoxMartinParams,
+    evaluated_params,
+)
+from dataprice.timeutil import UTC, ensure_aware
 
 log = logging.getLogger(__name__)
 
@@ -197,7 +223,7 @@ class SoxMartinResult:
     rung_budgets: tuple[Decimal, ...] = ()
     # v0.3 凯利层（kelly_enabled=False 时全为 0/空/None）。
     budget_rejects: int = 0  # 预算不足拒档（区别于 cap_rejects 预留帽拒档）
-    gate_rejects: int = 0  # ema 趋势门拒档
+    gate_rejects: int = 0  # 门拒档（v0.3 ema 趋势门 / v0.4 guard 日线护栏）
     kelly_points: tuple[KellyPoint, ...] = ()
     kelly_zero_count: int = 0  # 采样点 f_raw=0（凯利归零）次数
     reanchors: int = 0
@@ -299,11 +325,28 @@ def run_sox_martin(
         rung_weights(params.martin_mult, params.weight_decay, params.rung_count) if kelly else ()
     )
     # --- v0.3 可选 ema 门 / reanchor 的 EMA 状态（递推只用 ≤t 收盘） ---
-    ema_needed = params.gate_mode == "ema" or params.reanchor
+    # v0.4：guard 模式的 reanchor 用护栏判定，不需要 EMA。
+    ema_needed = params.gate_mode == "ema" or (params.reanchor and params.gate_mode != "guard")
     ema_fast_val: float | None = None
     ema_slow_val: float | None = None
     ema_close: float | None = None  # 最近一根**已完成** bar 的收盘
     ema_bars_seen = 0
+    # --- v0.4 guard 门：复用 sox_channel 日线护栏（会话日 D 只用 day<D 已收完日线） ---
+    guard_map = (
+        daily_guard_map(candles, bar_minutes=BAR_MINUTES, sma=GUARD_SMA, drift_days=GUARD_DRIFT_DAYS)
+        if params.gate_mode == "guard"
+        else {}
+    )
+
+    def guard_blocked(bar: Candle) -> bool:
+        return guard_map.get(bar.open_ts.astimezone(UTC).date(), NEUTRAL_GUARD).long_blocked
+
+    # --- v0.4 ATR TP 状态（Wilder 递推，bar 收盘后更新；进场用前一根收盘后的 ATR） ---
+    atr_needed = full and params.tp_mode == "atr"
+    atr_val: float | None = None
+    atr_seed = 0.0
+    atr_seen = 0
+    tr_prev_close: float | None = None
 
     def open_notional() -> Decimal:
         return sum((p.qty * p.entry for p in open_positions), Decimal("0"))
@@ -371,14 +414,25 @@ def run_sox_martin(
         level = levels[k - 1] if full else buy_rung(mid_d, width_d, k)
         if level <= 0:
             return
+        # v0.4 guard 门：日线护栏锁买档（只做多即锁全部新档）；只用已收完日线，无前视。
+        if params.gate_mode == "guard" and guard_blocked(bar):
+            gate_rejects += 1
+            return
         # v0.3 可选 ema 门：用前一根收盘后的 EMA 状态（bar 内不前视当根收盘）。
         if params.gate_mode == "ema" and not trend_healthy(
             ema_fast_val, ema_slow_val, ema_close, ema_bars_seen, params.ema_slow
         ):
             gate_rejects += 1
             return
-        # full: TP 距离 = entry×tp_pct；channel: tp_widths×width_at_entry。
-        tp_dist = level * Decimal(str(params.tp_pct)) if full else Decimal(str(params.tp_widths)) * width_d
+        # full: TP 距离 = entry×tp_pct；v0.4 atr 模式 = max(pct 距离, ATR14×atr_tp_mult)
+        # （ATR 价格单位，用前一根收盘后的 ATR，冻结于成交；未就绪回退 pct）。
+        # channel: tp_widths×width_at_entry（忽略 tp_mode）。
+        if full:
+            tp_dist = level * Decimal(str(params.tp_pct))
+            if params.tp_mode == "atr" and atr_val is not None:
+                tp_dist = max(tp_dist, Decimal(str(atr_val)) * Decimal(str(params.atr_tp_mult)))
+        else:
+            tp_dist = Decimal(str(params.tp_widths)) * width_d
         if not tp_cost_guard_ok(
             tp_dist, level, cost_multiple=params.cost_multiple, fee_maker=params.fee_maker
         ):
@@ -613,18 +667,33 @@ def run_sox_martin(
             ema_slow_val = ema_update(ema_slow_val, c, params.ema_slow)
             ema_close = c
             ema_bars_seen += 1
+        # --- v0.4 ATR14 Wilder 递推（当根收盘完成后；下一根进场才用得到） ---
+        if atr_needed:
+            tr = true_range(float(bar.high), float(bar.low), tr_prev_close)
+            tr_prev_close = float(bar.close)
+            atr_val, atr_seed = atr_update(atr_val, atr_seed, atr_seen, tr, ATR_PERIOD)
+            atr_seen += 1
         if (
             params.reanchor
             and full
             and anchor_price is not None
+            and anchor_index is not None
+            and index >= anchor_index  # 只在交易窗口内重锚（暖机段收盘不得对比未来 P0）
             and not open_positions
             and close_d > anchor_price
-            and trend_healthy(ema_fast_val, ema_slow_val, ema_close, ema_bars_seen, params.ema_slow)
         ):
-            # 空仓 + 趋势健康 + 现价高于锚 → 锚上移重建梯；预算/凯利样本/采样节奏延续。
-            anchor_price = close_d
-            levels = anchored_rungs(anchor_price, params.ladder_fractions)
-            reanchors += 1
+            # v0.4：guard 模式护栏未锁即可重锚（不要求 EMA 健康）；none/ema 仍要求 EMA 健康。
+            if params.gate_mode == "guard":
+                gate_ok = not guard_blocked(bar)
+            else:
+                gate_ok = trend_healthy(
+                    ema_fast_val, ema_slow_val, ema_close, ema_bars_seen, params.ema_slow
+                )
+            if gate_ok:
+                # 空仓 + 门健康 + 现价高于锚 → 锚上移重建梯；预算/凯利样本/采样节奏延续。
+                anchor_price = close_d
+                levels = anchored_rungs(anchor_price, params.ladder_fractions)
+                reanchors += 1
 
     open_inventory: OpenInventory | None = None
     if liquidation is None and open_positions:

@@ -29,7 +29,7 @@ from decimal import Decimal
 
 from dataprice.strategy.candles import Candle
 from dataprice.strategy.sox_martin.backtest import run_sox_martin
-from dataprice.strategy.sox_martin.params import evaluated_params
+from dataprice.strategy.sox_martin.params import v03_params
 from dataprice.timeutil import UTC
 
 GOLDEN_V03_BARS = 4450
@@ -143,7 +143,9 @@ def _freeze(trades) -> list[tuple]:
 
 def _run():
     bars = _golden_bars()
-    return run_sox_martin(bars, evaluated_params(), trade_start=bars[60].open_ts)
+    # v0.4 升级后 evaluated_params() 已是 v0.4 默认；本金样用 v03_params() 预设构造，
+    # 冻结值一字不动原样通过。
+    return run_sox_martin(bars, v03_params(), trade_start=bars[60].open_ts)
 
 
 def test_golden_v03_trades_under_locked_params():

@@ -11,10 +11,13 @@
 - 经验凯利搜索：f_raw = argmax mean(log(1+f×unit_r))，f∈[0,1] 步长 0.01；
   任何观测使 1+f×r ≤ 0 则该 f 无效；所有正候选不优于空仓（mean log ≤ 0）→ f_raw=0。
   平局取更小的 f（保守）。
-- 折扣：confidence = min(1, n/(2×min_samples))，min_samples=30；
-  f_used = min(max_strategy_pct=0.5, f_raw × kelly_fraction=0.25 × confidence)。
-- 预算 = 参考权益 × f_used；n < min_samples 暖机预算 = 参考权益 × warmup_pct=0.10。
+- 折扣：confidence = min(1, n/(2×min_samples))，**随 min_samples 联动**（v0.3 预设 30；
+  v0.4 默认 10）；f_used = min(max_strategy_pct=0.5, f_raw × kelly_fraction × confidence)
+  （kelly_fraction v0.3 预设 0.25，v0.4 默认 0.50）。
+- 预算 = 参考权益 × f_used；n < min_samples 暖机预算 = 参考权益 × warmup_pct
+  （v0.3 预设 0.10，v0.4 默认 0.30）。
   暖机是文章对「无仓位→无样本→无仓位」悖论的解法：先给小额预算让策略产生样本。
+  v0.4 放宽冷启动（W1）：让策略赚到有意义的样本再让凯利审批；凯利层语义不变。
 
 **不要用已平仓网格交易的胜率算凯利**——最大亏损藏在未平库存里（文章核心警告）。
 凯利不能把负期望变正，它只缩放在已有分布上。

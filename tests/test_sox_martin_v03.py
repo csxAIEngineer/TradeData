@@ -1,5 +1,8 @@
 """SOX 做多马丁网格 v0.3（凯利资金预算层 + 风控减仓层）单测。不连接数据库。
 
+v0.4 升级后 evaluated_params() 已是 v0.4 默认；本文件全部用 v03_params() 预设
+（冷启动 0.10/30/0.25、无门、pct TP、不重锚）复现 v0.3 语义，断言一字不动。
+
 覆盖（契约 v0.3 章节 + 任务要点）：
 - 凯利搜索正确性（已知分布 argmax）/ 无效 f 剔除 / 全不优于空仓 → 0 / 平局取小
 - confidence 折扣 / f_used 上限 / 暖机预算
@@ -34,7 +37,7 @@ from dataprice.strategy.sox_martin.kelly import (
     kelly_f_used,
     unit_r_sample,
 )
-from dataprice.strategy.sox_martin.params import SoxMartinParams, evaluated_params, v02_params
+from dataprice.strategy.sox_martin.params import SoxMartinParams, v02_params, v03_params
 from dataprice.timeutil import UTC
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
@@ -133,7 +136,7 @@ def _crash_bars() -> list[Candle]:
 
 def test_warmup_budget_splits_across_rungs():
     """暖机预算 100 → 五档各 20（文章 §5 拆档，消除固定预留死锁），总名义 ≤ 100。"""
-    result = run_sox_martin(_crash_bars(), evaluated_params())
+    result = run_sox_martin(_crash_bars(), v03_params())
     assert result.liquidation is None
     inv = result.open_inventory
     assert inv is not None
@@ -149,7 +152,7 @@ def test_warmup_budget_splits_across_rungs():
 
 def test_zero_budget_rejects_all_entries_distinct_from_cap():
     """warmup_pct=0 → 预算 0：全部拒档计 budget_rejects，cap_rejects=0，无成交。"""
-    result = run_sox_martin(_crash_bars(), evaluated_params(warmup_pct=0.0))
+    result = run_sox_martin(_crash_bars(), v03_params(warmup_pct=0.0))
     assert result.trades == ()
     assert result.open_inventory is None
     assert result.budget_rejects >= 5
@@ -173,7 +176,7 @@ def test_kelly_disabled_bypasses_all_v03_fields():
 
 def test_derisk_deepest_first_realized_loss():
     """采样点凯利归零 → 预算 0 → 从 entry 最低档逐批 taker+滑点全平，pnl 如实为负。"""
-    params = evaluated_params(
+    params = v03_params(
         sample_interval_bars=2, min_samples=1, warmup_pct=1.0  # 暖机预算 1000 → 五档各 200
     )
     bars = [_bar(0, 100.0, 100.4, 99.6, 100.0)]
@@ -213,7 +216,7 @@ def test_derisk_partial_stops_within_budget_and_buffer():
     bars.append(_bar(1, 100.0, 100.2, 49.5, 50.0))  # down_1 50 进 500（qty 10）
     bars.append(_bar(2, 50.0, 72.0, 49.8, 71.7))  # 采样：E 1000→1075.5，r≈+0.1 → f_raw=1
     bars += _flat(1, start=3, price=71.7)
-    result = run_sox_martin(bars, evaluated_params(**base))
+    result = run_sox_martin(bars, v03_params(**base))
     # n=1 confidence=0.5 → f_used=0.5 → 预算 500；名义 1000 > 550 → 减 deepest。
     derisks = [t for t in result.trades if t.reason == "derisk"]
     assert len(derisks) == 1
@@ -225,7 +228,7 @@ def test_derisk_partial_stops_within_budget_and_buffer():
     assert inv.rungs == ("down_2",)  # 顶档（rung_count=2）保留，名义 500 ≤ 预算
     assert result.kelly_points[0].derisk_closed == 1
     # buffer 加大到 1.0：阈值 500×2=1000，名义 1000 不超 → 不减仓。
-    result_buf = run_sox_martin(bars, evaluated_params(rebalance_buffer=1.0, **base))
+    result_buf = run_sox_martin(bars, v03_params(rebalance_buffer=1.0, **base))
     assert [t for t in result_buf.trades if t.reason == "derisk"] == []
     assert result_buf.open_inventory.count == 2
 
@@ -310,7 +313,7 @@ def test_reanchor_moves_up_only_when_flat_and_healthy():
 
 def test_reanchor_continues_kelly_samples_and_budget():
     """重锚只重建梯：采样节奏（相对原锚）与预算延续，不重置凯利样本。"""
-    params = evaluated_params(reanchor=True, sample_interval_bars=3)
+    params = v03_params(reanchor=True, sample_interval_bars=3)
     bars = _reanchor_bars()
     result = run_sox_martin(bars, params, trade_start=bars[60].open_ts)
     assert result.reanchors == 1
@@ -346,7 +349,7 @@ def test_weight_decay_engine_sizes_top_rung_bigger():
     bars = [_bar(0, 100.0, 100.4, 99.6, 100.0)]
     bars.append(_bar(1, 100.0, 100.2, 19.5, 20.0))
     bars += _flat(2, start=2, price=20.0)
-    result = run_sox_martin(bars, evaluated_params(weight_decay=0.85))
+    result = run_sox_martin(bars, v03_params(weight_decay=0.85))
     inv = result.open_inventory
     assert inv is not None and inv.count == 5
     expected = budget_rung_notionals(Decimal("100"), 5, weight_decay=0.85)
@@ -380,7 +383,7 @@ def _osc_bars(n: int = 42) -> list[Candle]:
 
 def test_no_lookahead_prefix_equivalence_kelly():
     """凯利只用 ≤t 样本：前缀回测与全量在重叠段逐笔/曲线/采样点一致。"""
-    params = evaluated_params(sample_interval_bars=5, min_samples=2, warmup_pct=1.0)
+    params = v03_params(sample_interval_bars=5, min_samples=2, warmup_pct=1.0)
     bars = _osc_bars(42)
     full = run_sox_martin(bars, params)
     prefix = run_sox_martin(bars[:25], params)
@@ -406,7 +409,7 @@ def test_no_lookahead_ema_gate_prefix():
 
 
 def test_v03_params_validation():
-    p = evaluated_params()
+    p = v03_params()
     assert p.version == "v0.3" and p.kelly_enabled is True
     assert p.sample_interval_bars == 144 and p.min_samples == 30
     assert p.kelly_fraction == 0.25 and p.max_strategy_pct == 0.5
