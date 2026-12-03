@@ -170,3 +170,10 @@ uv run dataprice sniper-web --help
 看图用 `dataprice sniper-chart`，或本机页面 `dataprice sniper-web`。两条都读同一次顺序单仓，不改这里的参数和出场规则。说明在 `doc/sniper_chart.md`。
 
 `tests/test_sniper.py` 不连接 ClickHouse。它核对门的 θ、周末沿用、t-1、日线不把当天收盘用进当天 4H、订单块和公允价值缺口各自的多空回踩、只有摆动点时不开仓、刺破远端再收回不做、止损在回踩影线、逐仓按保证金比例和杠杆定数量、账户 R 默认 3，以及 GATE=0 不平仓。仓库里没有一段可复现的 sniper 行情样本，历史净盈亏以本地 `sniper-backtest` 的输出为准。
+
+## 工程注记（不改规则）
+
+- `exit_ts` 是出场所在那根 bar 的开盘时间，不是成交时刻。成交发生在 bar 内（止损/目标价）或收盘（`end` 收尾）。图表 hover 里的"出场时间"按此理解。
+- 止损/目标的触发比较在 float 域（`bar.high/low` 对 `float(stop/target)`），成交价在 Decimal 域量化到 1e-6。量化边界附近的行为由金样测试固化，不改比较域。
+- 取门有两条路径：原始宏观日频现算，或读合成的 `factor_macro_gate`。合成表只铺到最后一条观测 +3 天，原始路径允许最多 10 天陈旧。价格窗口尾部超出合成表覆盖时，尾部会话按关门处理，`load_stored_sniper_view` 会记 WARNING。两条路径的尾部成交可能不同，这是已知口径差异，不是规则变化。
+- 回测热循环用增量失效扫描（`entry.RetestScanner`）：进过区的区永久失效，与逐 bar 重扫（`find_retest`）逐笔等价。等价性护栏在 `tests/test_sniper_golden.py`：锁定参数下 39 笔合成金样逐字段冻结，外加扫描器与 `find_retest` 的逐 bar 差分对照。任何重构必须先过这份金样。

@@ -73,7 +73,14 @@ def materialize_book(
     start: date | None = None,
     end: date | None = None,
 ) -> tuple[EffectiveGate, ...]:
-    """从第一条宏观的次日铺到最后一条之后的第三个自然日，把紧接着的周末也写上。"""
+    """从第一条宏观的次日铺到最后一条之后的第三个自然日，把紧接着的周末也写上。
+
+    horizon 与陈旧容忍的关系（锁定，勿改）：这里 ``end = max(obs) + 3 天``（不含），
+    只比 ``GateCalendar.on`` 的 ``macro_max_stale_days``（默认 10 天）短。因此价格窗口
+    尾部超出 stored 门覆盖时，stored 路径按关门处理，而现算路径在陈旧容忍内仍可能开门；
+    两条路径尾部不一致是已知差异。改 +3 天 horizon 会改变成交，需所有者批准。
+    ``load_stored_sniper_view`` 对这种尾部缺口记 WARNING，只诊断不对齐。
+    """
     params = params or SniperParams()
     dates = [point.obs_date for name in MACRO_FACTORS for point in getattr(book, name)]
     if not dates:

@@ -93,6 +93,48 @@ def stop_beyond_wick(side: Side, wick: float, buffer_bps: float) -> float:
     return wick * (1.0 + shift)
 
 
+class RetestScanner:
+    """增量回踩扫描。逐 bar 调用时与 ``find_retest`` 逐笔等价，但快得多。
+
+    ``_fresh(zone, t)`` 为真 ⟺ 没有 j∈(formed, t) 进过该区。进过区的区永久失效，
+    不会复活。所以每根 bar 结束后（``advance``，持仓中、关门、跳过暖机的 bar 也要调）
+    把这根进过的区剔除，评估时只扫存活区。选区逻辑与 ``find_retest`` 完全一致：
+    同根多空都成立放弃；同侧取形成最晚；同 formed 先订单块再缺口。
+    """
+
+    def __init__(self, bars: Sequence[Candle], zones: Sequence[Zone]) -> None:
+        self._bars = bars
+        self._live: list[Zone] = list(zones)
+
+    def retest(self, index: int) -> Retest | None:
+        if index < 1 or index >= len(self._bars):
+            return None
+        bar = self._bars[index]
+        hits = [zone for zone in self._live if zone.formed < index and _holds(bar, zone)]
+        buys = [zone for zone in hits if zone.side == "buy"]
+        sells = [zone for zone in hits if zone.side == "sell"]
+        if buys and sells:
+            return None
+        chosen_list = buys or sells
+        if not chosen_list:
+            return None
+        chosen = max(chosen_list, key=lambda zone: (zone.formed, -_KIND_RANK[zone.kind]))
+        return Retest(
+            side=chosen.side,
+            kind=chosen.kind,
+            zone_low=chosen.low,
+            zone_high=chosen.high,
+            wick=bar.low if chosen.side == "buy" else bar.high,
+        )
+
+    def advance(self, index: int) -> None:
+        """这根结束后，永久剔除它进过的区。必须在 ``retest(index)`` 之后调用。"""
+        bar = self._bars[index]
+        self._live = [
+            zone for zone in self._live if not (zone.formed < index and _entered(bar, zone))
+        ]
+
+
 def _order_blocks(bars: Sequence[Candle]) -> list[Zone]:
     """阴线的下一根收盘站上它的最高价，是看涨订单块。阳线对称是看跌。十字星不算。"""
     zones: list[Zone] = []

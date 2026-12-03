@@ -8,6 +8,7 @@ GATE=0 只是不开新仓，不平掉手里的单。偏向翻掉也不平。
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -17,14 +18,21 @@ from dataprice.config import Settings
 from dataprice.contracts import Side, q_px
 from dataprice.strategy.candles import Candle, assert_sorted
 from dataprice.strategy.sniper.bias import DailyBias, bias_for_session, daily_bias
-from dataprice.strategy.sniper.entry import Zone, find_retest, liquidity_zones, stop_beyond_wick
+from dataprice.strategy.sniper.entry import RetestScanner, liquidity_zones, stop_beyond_wick
 from dataprice.strategy.sniper.macro_gate import EffectiveGate, GateCalendar, MacroBook
-from dataprice.strategy.sniper.params import SniperParams, evaluated_params
+from dataprice.strategy.sniper.params import MACRO_FACTORS, SniperParams, evaluated_params
 from dataprice.strategy.sniper.resample import to_4h, to_daily
 from dataprice.strategy.sniper.risk import TradePlan, fill_price, plan_trade, trade_pnl
 from dataprice.timeutil import UTC, ensure_aware
 
+log = logging.getLogger(__name__)
+
 ExitReason = Literal["stop", "target", "end"]
+
+# stored 回测在 start 之前多取 120 天 60m：给日线偏向（EMA/结构/枢轴）暖机，交易仍从 start 起。
+PRICE_WARMUP_DAYS = 120
+# stored 回测在 start 之前多取 400 天宏观日频：给 macro_lookback 中位数窗口暖机并容忍节假日缺口。
+MACRO_WARMUP_DAYS = 400
 
 
 @dataclass(frozen=True)
@@ -95,19 +103,21 @@ def run_sniper(
     trades: list[SniperTrade] = []
     position: _Position | None = None
     skipped = 0
-    zones = liquidity_zones(bars_4h)
+    scanner = RetestScanner(bars_4h, liquidity_zones(bars_4h))
     for index, bar in enumerate(bars_4h):
         if position is not None:
             closed = _advance(position, bar, index, params)
             if closed is not None:
                 trades.append(closed)
                 position = None
-            continue
-        if trade_start is not None and bar.open_ts < trade_start:
-            continue
-        opened, skipped_one = _try_open(bars_4h, index, biases, calendar, params, zones)
-        skipped += skipped_one
-        position = opened
+        elif trade_start is not None and bar.open_ts < trade_start:
+            pass
+        else:
+            opened, skipped_one = _try_open(bars_4h, index, biases, calendar, params, scanner)
+            skipped += skipped_one
+            position = opened
+        # 每根都要推进失效集合：_fresh 看的是所有 bar，与持仓/门状态无关。
+        scanner.advance(index)
     if position is not None:
         last = len(bars_4h) - 1
         trades.append(_close_at(position, bars_4h[last], last, "end", params))
@@ -212,8 +222,8 @@ def load_stored_sniper_view(
     params = params or evaluated_params()
     ensure_aware(start)
     ensure_aware(end)
-    price_start = start - timedelta(days=120)
-    macro_start = (start - timedelta(days=400)).date()
+    price_start = start - timedelta(days=PRICE_WARMUP_DAYS)
+    macro_start = (start - timedelta(days=MACRO_WARMUP_DAYS)).date()
     with market_session(settings) as repo:
         frame = repo.query_bars([symbol], "60m", price_start, end)
         macro_frame = repo.query_macro_daily(macro_start, end.date())
@@ -226,6 +236,23 @@ def load_stored_sniper_view(
     if not book.is_empty():
         macro: MacroBook | None = book
         gates = None
+        thin = [name for name in MACRO_FACTORS if len(getattr(book, name)) < params.macro_min_obs]
+        if thin:
+            log.warning(
+                "宏观书四因子不齐或点数不足（%s 少于 macro_min_obs=%s 点），"
+                "仍按优先规则走原始书现算路径；这些因子缺窗口的会话日门=0，不开新仓。",
+                ", ".join(thin),
+                params.macro_min_obs,
+            )
+        latest = max(point.obs_date for name in MACRO_FACTORS for point in getattr(book, name))
+        if (end.date() - latest).days > params.macro_max_stale_days:
+            log.warning(
+                "宏观书最新观测 %s 距窗口末端 %s 超过 macro_max_stale_days=%s 天，"
+                "尾部会话日将因陈旧关门（门=0，不开新仓）；仍走原始书现算路径。",
+                latest,
+                end.date(),
+                params.macro_max_stale_days,
+            )
     elif stored:
         macro = None
         gates = {row.effective_date: row for row in stored}
@@ -241,6 +268,18 @@ def load_stored_sniper_view(
             f"ClickHouse 里没有 {symbol} 60m。先执行: "
             f"uv run dataprice backfill --symbol {symbol} --freq 60m"
         )
+    if gates is not None and stored:
+        last_session = candles[-1].open_ts.astimezone(UTC).date()
+        last_effective = max(row.effective_date for row in stored)
+        if last_effective < last_session:
+            log.warning(
+                "stored 门只覆盖到 %s，价格窗口尾部会话日到 %s：materialize_book 只铺到 max(obs)+3 天，"
+                "而 GateCalendar.on 允许 macro_max_stale_days=%s 天陈旧，两条取门路径尾部不一致；"
+                "超出覆盖的尾部会话日将按关门处理（不开新仓）。只诊断，不改取门规则。",
+                last_effective,
+                last_session,
+                params.macro_max_stale_days,
+            )
     return sniper_intraday_view(
         candles,
         params,
@@ -265,7 +304,7 @@ def _try_open(
     biases: Sequence[DailyBias],
     calendar: Mapping[date, EffectiveGate],
     params: SniperParams,
-    zones: Sequence[Zone],
+    scanner: RetestScanner,
 ) -> tuple[_Position | None, int]:
     if index + 1 >= len(bars):
         return None, 0
@@ -277,7 +316,7 @@ def _try_open(
     bias = bias_for_session(biases, session)
     if bias is None or bias.bias == "flat":
         return None, 0
-    signal = find_retest(bars, index, zones)
+    signal = scanner.retest(index)
     if signal is None:
         return None, 0
     if signal.side == "buy" and bias.bias != "long":

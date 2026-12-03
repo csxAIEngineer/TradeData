@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 from datetime import date, datetime, timezone
 from io import StringIO
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from dataprice.strategy.sniper.macro_gate import MacroBook, MacroPoint
+
+log = logging.getLogger(__name__)
 
 FRED_IDS = {
     "tips_10y": "DFII10",
@@ -41,16 +44,21 @@ def fetch_macro_book(timeout: float = 30.0) -> MacroBook:
 
 
 def parse_fred_csv(series_id: str, text: str) -> list[MacroPoint]:
-    """FRED graph CSV。小数点或空值是缺失，跳过。周末行拒绝交给 MacroPoint。"""
+    """FRED graph CSV。小数点或空值是缺失，跳过。周末行拒绝交给 MacroPoint。
+
+    日期列旧版叫 ``DATE``，2026 年起 FRED 改成 ``observation_date``，两种都认。
+    """
     reader = csv.DictReader(StringIO(text))
-    if reader.fieldnames is None or series_id not in reader.fieldnames or "DATE" not in reader.fieldnames:
+    fields = reader.fieldnames or []
+    date_col = next((col for col in ("DATE", "observation_date") if col in fields), None)
+    if date_col is None or series_id not in fields:
         raise ValueError(f"FRED CSV 不是 {series_id} 的日期和收盘")
     points: list[MacroPoint] = []
     for row in reader:
         raw = (row.get(series_id) or "").strip()
         if raw in {"", "."}:
             continue
-        obs = date.fromisoformat(row["DATE"])
+        obs = date.fromisoformat(row[date_col])
         if obs.weekday() >= 5:
             continue
         points.append(MacroPoint(obs, float(raw)))
@@ -82,6 +90,13 @@ def parse_yahoo_chart(payload: dict, symbol: str) -> list[MacroPoint]:
         points.append(MacroPoint(obs, float(close)))
     if not points:
         raise ValueError(f"Yahoo {symbol} 没有可用收盘")
+    if points[-1].obs_date == datetime.now(timezone.utc).date():
+        log.warning(
+            "Yahoo %s 最后一条 obs_date=%s 是今天（UTC）：当日未收盘，该收盘是临时值。"
+            "仍保留该点作为门输入，不剔除。",
+            symbol,
+            points[-1].obs_date,
+        )
     return points
 
 

@@ -100,6 +100,10 @@ class GateCalendar:
     def __init__(self, book: MacroBook, params: SniperParams | None = None) -> None:
         self.params = params or SniperParams()
         self._series = {name: getattr(book, name) for name in MACRO_FACTORS}
+        # 每条序列的日期列只在这里建一次，_window 用 bisect 切片，避免逐 obs 日重建（O(n²)）。
+        self._series_dates = {
+            name: tuple(point.obs_date for point in points) for name, points in self._series.items()
+        }
         dates: set[date] = set()
         for points in self._series.values():
             dates.update(point.obs_date for point in points)
@@ -142,7 +146,7 @@ class GateCalendar:
         levels: dict[str, float] = {}
         components: dict[str, float] = {}
         for name, points in self._series.items():
-            window = _window(points, obs, self.params.macro_lookback)
+            window = _window(points, self._series_dates[name], obs, self.params.macro_lookback)
             if len(window) < self.params.macro_min_obs:
                 return _closed(obs, obs, self.params.macro_version)
             latest = window[-1]
@@ -205,8 +209,13 @@ def _check_series(points: tuple[MacroPoint, ...], name: str) -> None:
         last = point.obs_date
 
 
-def _window(points: tuple[MacroPoint, ...], obs: date, lookback: int) -> tuple[MacroPoint, ...]:
-    dates = [point.obs_date for point in points]
+def _window(
+    points: tuple[MacroPoint, ...],
+    dates: tuple[date, ...],
+    obs: date,
+    lookback: int,
+) -> tuple[MacroPoint, ...]:
+    """``dates`` 是 ``points`` 的 obs_date 列，调用方预计算并保证严格升序。"""
     end = bisect.bisect_right(dates, obs)
     start = max(0, end - lookback)
     return points[start:end]

@@ -58,6 +58,7 @@ def candles_from_frame(frame: pd.DataFrame) -> list[Candle]:
 
 
 def assert_sorted(candles: list[Candle] | tuple[Candle, ...]) -> None:
-    for prev, cur in zip(candles, candles[1:]):
-        if cur.open_ts <= prev.open_ts:
+    # 逐对比较，不做 candles[1:] 切片复制；判定与旧 zip 写法一致。
+    for index in range(1, len(candles)):
+        if candles[index].open_ts <= candles[index - 1].open_ts:
             raise ValueError("K 线必须按 open_ts 严格升序")

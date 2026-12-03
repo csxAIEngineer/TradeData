@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import bisect
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal, Sequence
@@ -58,8 +59,12 @@ def daily_bias(bars: Sequence[Candle], params: SniperParams | None = None) -> tu
     swing_highs, swing_lows = _swings(bars, params.pivot_k)
     rows: list[DailyBias] = []
     for index, bar in enumerate(bars):
-        known_highs = [pivot for pivot in swing_highs if pivot + params.pivot_k <= index]
-        known_lows = [pivot for pivot in swing_lows if pivot + params.pivot_k <= index]
+        # 枢轴已确认 ⇔ pivot + pivot_k <= index。swing 列表升序，bisect 取已确认段；
+        # _higher/_lower 只看最后两个，截最后两个即可，判定逐值不变。
+        high_cut = bisect.bisect_right(swing_highs, index - params.pivot_k)
+        low_cut = bisect.bisect_right(swing_lows, index - params.pivot_k)
+        known_highs = swing_highs[max(0, high_cut - 2) : high_cut]
+        known_lows = swing_lows[max(0, low_cut - 2) : low_cut]
         hh_hl = _higher(bars, known_highs, "high") and _higher(bars, known_lows, "low")
         lh_ll = _lower(bars, known_highs, "high") and _lower(bars, known_lows, "low")
         above = False
@@ -93,13 +98,13 @@ def daily_bias(bars: Sequence[Candle], params: SniperParams | None = None) -> tu
 
 
 def bias_for_session(rows: Sequence[DailyBias], session: date) -> DailyBias | None:
-    """会话日只用更早的日线。当天的日线收盘还不能用。"""
-    chosen: DailyBias | None = None
-    for row in rows:
-        if row.day >= session:
-            break
-        chosen = row
-    return chosen
+    """会话日只用更早的日线。当天的日线收盘还不能用。
+
+    ``rows`` 按 ``day`` 严格升序（``daily_bias`` 的保证），bisect 找第一个 >= session 的位置，
+    取它前一根；与旧的线性扫描逐字段一致。
+    """
+    index = bisect.bisect_left(rows, session, key=lambda row: row.day)
+    return rows[index - 1] if index > 0 else None
 
 
 def _dates(bars: Sequence[Candle]) -> list[date]:

@@ -147,6 +147,8 @@ class TpoVwapResult:
     first_close: float
     last_close: float
     sessions: int
+    low_coverage_sessions: int = 0
+    """首尾两根齐全（判为完整）但实际根数少于 1440/bar_minutes 的 UTC 日数。只作诊断，不改判定。"""
 
 
 @dataclass(frozen=True)
@@ -265,6 +267,7 @@ def run_tpo_vwap(
         first_close=candles[0].close,
         last_close=candles[-1].close,
         sessions=len(profiles),
+        low_coverage_sessions=_low_coverage_complete_days(candles, params),
     )
 
 
@@ -418,6 +421,14 @@ def format_tpo_vwap_report(
             f"{params.bar_minutes}m {result.bars} 根，完整 TPO 日 {result.sessions}，平仓 {len(result.trades)}。"
             f"其中影线碰到 VAL/TPOC（空头则是 VAH/TPOC）的有 {touches} 笔。出场：{reason_text}。"
         ),
+        *(
+            [
+                f"低覆盖完整日 {result.low_coverage_sessions} 个：首尾两根齐全但实际根数不足期望"
+                f"（每日 {(24 * 60) // params.bar_minutes} 根）。完整性判定未收紧，这些日仍按完整日参与结构。"
+            ]
+            if result.low_coverage_sessions
+            else []
+        ),
         "切分用进场 K 线的开盘时间。训练早于 2026-03-01，留出从这一天起。这些成交没有再拿去改参数。",
         "净基点是各笔盈亏除以该笔进场名义（进场价×手数）后的基点之和。平均 R 用成交价相对初始止损，不含手续费。",
         "最大回撤是该窗口已平仓盈亏按平仓顺序走出的峰值回撤，单位与净盈亏相同。",
@@ -504,13 +515,13 @@ def _simulate(
         else:
             day_high = max(day_high, bar.high)
             day_low = min(day_low, bar.low)
-        band = _vwap_from_sums(sum_pv, sum_v, sum_p2, params.band_mult)
+        # 有成交量先更新累计再算带；零成交量根用旧累计。每根只算一次 band，数值与旧的两段式一致。
         if bar.volume > 0:
             typical = (bar.high + bar.low + bar.close) / 3.0
             sum_pv += typical * bar.volume
             sum_v += bar.volume
             sum_p2 += typical * typical * bar.volume
-            band = _vwap_from_sums(sum_pv, sum_v, sum_p2, params.band_mult)
+        band = _vwap_from_sums(sum_pv, sum_v, sum_p2, params.band_mult)
         if position is None and allow and profile is not None and day_open is not None and band is not None:
             if day_high - day_low > params.range_mult * (profile.vah - profile.val):
                 allow = False
@@ -774,6 +785,19 @@ def _completed_profiles(
 def _session_complete(bars: Sequence[Candle], bar_minutes: int) -> bool:
     clocks = {_clock(bar.open_ts) for bar in bars}
     return (0, 0) in clocks and session_last_clock(bar_minutes) in clocks
+
+
+def _low_coverage_complete_days(candles: Sequence[Candle], params: TpoVwapParams) -> int:
+    """判为完整但实际根数不足期望（1440/bar_minutes）的 UTC 日数。只诊断，不收紧完整性判定。"""
+    expected = (24 * 60) // params.bar_minutes
+    grouped: dict[date, list[Candle]] = {}
+    for bar in candles:
+        grouped.setdefault(_utc_date(bar.open_ts), []).append(bar)
+    return sum(
+        1
+        for bars in grouped.values()
+        if len(bars) < expected and _session_complete(bars, params.bar_minutes)
+    )
 
 
 def _choose_step(low_tick: int, high_tick: int, target_rows: int, row_limit: int) -> tuple[int, int, int]:
