@@ -1,4 +1,4 @@
-"""SOX 做多马丁网格的回测（v0.1 channel / v0.2 full）。判断本身不读库。
+"""SOX 做多马丁网格的回测（v0.1 channel / v0.2 full / v0.3 凯利预算层）。判断本身不读库。
 
 只做多、永不止损、每单独立 TP、全仓强平建模（契约 doc/sox_martin_v0.md）。
 多仓并发账本比 sox_grid 简单（无 SL、无 pause、无斜率门、无日线护栏），但多了
@@ -35,8 +35,31 @@ trade.funding_paid 记录该仓持仓期间被扣的合计，供审计。强平�
 总名义帽 = 权益 × max_total_leverage（当前权益，复利），超限拒新档计数。
 权益复利：每笔 TP 平仓后权益 += pnl。
 
-双权益曲线：realized_curve 每笔平仓后记一点（含强平单）；mark_curve 每根 bar
-收盘记一点（含暖机段；强平那根记残值）。两条曲线的差就是马丁的幻觉来源。
+双权益曲线：realized_curve 每笔平仓后记一点（含强平/derisk 单）；mark_curve 每根 bar
+收盘记一点（含暖机段；强平那根记残值；derisk 那根记减仓后标记）。两条曲线的差就是
+马丁的幻觉来源。
+
+v0.3（kelly_enabled=True）差量：v0.2 网格层（档价/TP/做T循环/预留帽）保留，上面加
+凯利预算层 + 风控减仓层（契约 v0.3 章节，FMZ 文章 §4-5）：
+- 采样：锚定根收盘记基线（标记权益/名义），此后每 sample_interval_bars=144 根采样。
+  unit_r = (E_t/E_{t-1}−1)/avg_exposure，exp=名义/初始权益（固定）；avg_exposure<1e-6
+  的区间不产生样本（基线仍推进）。只用 ≤t 数据，无前视。
+- 预算：f_raw=经验凯利 argmax mean(log(1+f×r))（f∈[0,1] 步长 0.01，1+f×r≤0 无效，
+  全不优于空仓→0）；confidence=min(1,n/60)；f_used=min(0.5, f_raw×0.25×confidence)；
+  n≥30 预算=初始权益×f_used，n<30 暖机预算=初始权益×0.10。
+- 尺寸（实现定夺 2026-12-03，lead 批准）：凯利开启时每档名义 = min(当前预算×w_k/5,
+  v0.2 固定预留预算)。文章 §5 层资金按权重在总预算内拆分；固定预留 200>暖机 100
+  会死锁（永久拒档→永久空仓→无样本）。凯利关闭时固定预留语义一字不动。
+- 进场门：已有名义+新档名义 ≤ min(凯利预算, v0.2 预留帽)；预算不足计 budget_rejects
+  （区别于 cap_rejects）。gate_mode="ema" 时另需趋势健康（EMA20≥EMA50 且
+  close≥EMA50，用**前一根**收盘后的 EMA 状态判定，暖机不足视为不健康），拒档计
+  gate_rejects。
+- 减仓：采样点名义 > 预算×(1+rebalance_buffer=0.10) → 从 entry 最低档（最深）逐批
+  按采样根收盘 taker+滑点平到预算内，reason="derisk"，pnl 如实（可负）。减仓走路径
+  账本（register_close：权益/已实现曲线/档位释放），采样根 mark 曲线记减仓后标记。
+- reanchor=True：bar 收盘空仓 + 趋势健康（当根收盘 EMA）+ 收盘 > 当前锚 → 锚上移
+  现价重建梯（只上移），预算/凯利样本延续，计 reanchors。
+- 强平检查仍在采样/减仓之前（真实风险边界不变）；强平终止则不再采样。
 """
 
 from __future__ import annotations
@@ -62,19 +85,28 @@ from dataprice.strategy.sox_martin.grid import (
     anchored_rungs,
     buy_rung,
     channel_series,
+    ema_update,
     entry_crosses,
     full_budgets,
     martin_weights,
+    rung_weights,
     segments,
     tp_cost_guard_ok,
     tp_price,
+    trend_healthy,
+)
+from dataprice.strategy.sox_martin.kelly import (
+    empirical_kelly,
+    kelly_budget,
+    kelly_f_used,
+    unit_r_sample,
 )
 from dataprice.strategy.sox_martin.params import SoxMartinParams, evaluated_params
 from dataprice.timeutil import ensure_aware
 
 log = logging.getLogger(__name__)
 
-ExitReason = Literal["target", "liquidation"]
+ExitReason = Literal["target", "liquidation", "derisk"]
 
 # stored 回测在 start 之前多取 60 天暖机（10m×20 通道），交易仍从 start 起。
 WARMUP_DAYS = 60
@@ -123,6 +155,22 @@ class OpenInventory:
 
 
 @dataclass(frozen=True)
+class KellyPoint:
+    """一个凯利采样点（采样根收盘）。mark_equity/notional 是减仓前的采样值；
+    derisk_closed 是该点减仓平掉的档数；budget/f_used 是该点之后的生效预算。"""
+
+    bar_index: int
+    ts: datetime  # 采样根收盘时刻
+    n_samples: int
+    f_raw: float
+    f_used: float
+    budget: Decimal
+    mark_equity: Decimal
+    notional: Decimal
+    derisk_closed: int
+
+
+@dataclass(frozen=True)
 class SoxMartinResult:
     trades: tuple[SoxMartinTrade, ...]
     bars: int  # 输入 K 线总数
@@ -143,9 +191,18 @@ class SoxMartinResult:
     liquidation: LiquidationEvent | None
     open_inventory: OpenInventory | None
     # v0.2 full 模式锚定信息（channel 模式为 None/空）：P0、固定档位表、固定预留预算。
+    # reanchor 时 anchor_price/rung_levels 是最后一次锚定（rung_budgets 仍按初始权益）。
     anchor_price: Decimal | None = None
     rung_levels: tuple[Decimal, ...] = ()
     rung_budgets: tuple[Decimal, ...] = ()
+    # v0.3 凯利层（kelly_enabled=False 时全为 0/空/None）。
+    budget_rejects: int = 0  # 预算不足拒档（区别于 cap_rejects 预留帽拒档）
+    gate_rejects: int = 0  # ema 趋势门拒档
+    kelly_points: tuple[KellyPoint, ...] = ()
+    kelly_zero_count: int = 0  # 采样点 f_raw=0（凯利归零）次数
+    reanchors: int = 0
+    final_budget: Decimal | None = None  # 结束时生效预算（暖机期=暖机预算）
+    final_f_used: float | None = None  # 最后一次采样算出的 f_used（无采样=0）
 
 
 @dataclass
@@ -189,15 +246,21 @@ def run_sox_martin(
     # 在锚定时一次性固定；只用锚定根自己的收盘，入场只发生在锚定根及之后（无前视）。
     full = params.range_mode == "full"
     anchor_price: Decimal | None = None
+    anchor_index: int | None = None
     levels: tuple[Decimal, ...] = ()
     budgets: tuple[Decimal, ...] = ()
     if full:
-        for bar in candles:
+        for i, bar in enumerate(candles):
             if trade_start is None or bar.open_ts >= trade_start:
                 anchor_price = _px(bar.close)
+                anchor_index = i
                 levels = anchored_rungs(anchor_price, params.ladder_fractions)
                 budgets = full_budgets(
-                    params.equity, params.max_total_leverage, params.rung_count, params.martin_mult
+                    params.equity,
+                    params.max_total_leverage,
+                    params.rung_count,
+                    params.martin_mult,
+                    weight_decay=params.weight_decay,
                 )
                 break
 
@@ -217,6 +280,30 @@ def run_sox_martin(
     ev_ptr = 0
     processed = 0
     last_bar = candles[0]
+
+    # --- v0.3 凯利层状态（kelly_enabled=False 时全部旁路） ---
+    kelly = params.kelly_enabled
+    ref_equity = params.equity  # 参考权益 = 初始权益，固定（exp 的分母）
+    kelly_returns: list[float] = []
+    budget = kelly_budget(ref_equity, 0, 0.0, min_samples=params.min_samples, warmup_pct=params.warmup_pct) if kelly else Decimal("0")
+    f_used_now = 0.0
+    prev_sample_mark: Decimal | None = None
+    prev_sample_notional = Decimal("0")
+    kelly_points: list[KellyPoint] = []
+    kelly_zero_count = 0
+    budget_rejects = 0
+    gate_rejects = 0
+    reanchors = 0
+    # 凯利模式每档名义 = 当前预算×权重/5（权重均值1），再对每档取 min(固定预留)。
+    kelly_weights = (
+        rung_weights(params.martin_mult, params.weight_decay, params.rung_count) if kelly else ()
+    )
+    # --- v0.3 可选 ema 门 / reanchor 的 EMA 状态（递推只用 ≤t 收盘） ---
+    ema_needed = params.gate_mode == "ema" or params.reanchor
+    ema_fast_val: float | None = None
+    ema_slow_val: float | None = None
+    ema_close: float | None = None  # 最近一根**已完成** bar 的收盘
+    ema_bars_seen = 0
 
     def open_notional() -> Decimal:
         return sum((p.qty * p.entry for p in open_positions), Decimal("0"))
@@ -253,12 +340,42 @@ def run_sox_martin(
             pos,
         )
 
+    def close_derisk(pos: _Position, bar: Candle, index: int, exit_px: Decimal) -> None:
+        """v0.3 风控减仓：采样根收盘 taker+滑点平掉最深档，pnl 如实（可负）。"""
+        entry_fee = _fee(pos.qty, pos.entry, params.fee_maker)
+        exit_fee = _fee(pos.qty, exit_px, params.fee_taker)
+        pnl = q_cash(pos.qty * (exit_px - pos.entry) - entry_fee - exit_fee)
+        register_close(
+            SoxMartinTrade(
+                rung=pos.rung,
+                entry_index=pos.entry_index,
+                exit_index=index,
+                entry_ts=pos.entry_ts,
+                exit_ts=bar.open_ts + timedelta(minutes=BAR_MINUTES),
+                entry=pos.entry,
+                exit=exit_px,
+                qty=pos.qty,
+                target=pos.target,
+                reason="derisk",
+                pnl=pnl,
+                funding_paid=q_cash(pos.funding_accrued),
+                leverage_used=pos.leverage_used,
+            ),
+            pos,
+        )
+
     def try_open(k: int, bar: Candle, index: int, mid_d: Decimal, width_d: Decimal) -> None:
-        nonlocal cap_rejects, cost_skips, peak, peak_notional
+        nonlocal cap_rejects, cost_skips, peak, peak_notional, budget_rejects, gate_rejects
         if equity <= 0:
             return
         level = levels[k - 1] if full else buy_rung(mid_d, width_d, k)
         if level <= 0:
+            return
+        # v0.3 可选 ema 门：用前一根收盘后的 EMA 状态（bar 内不前视当根收盘）。
+        if params.gate_mode == "ema" and not trend_healthy(
+            ema_fast_val, ema_slow_val, ema_close, ema_bars_seen, params.ema_slow
+        ):
+            gate_rejects += 1
             return
         # full: TP 距离 = entry×tp_pct；channel: tp_widths×width_at_entry。
         tp_dist = level * Decimal(str(params.tp_pct)) if full else Decimal(str(params.tp_widths)) * width_d
@@ -268,8 +385,17 @@ def run_sox_martin(
             cost_skips += 1
             return
         if full:
-            # 预留预算锚定时固定（初始权益×lev/5），TP 利润复利进权益但不改预留。
-            notional = budgets[k - 1]
+            if kelly:
+                # v0.3：每档名义 = min(当前预算×w_k/5, v0.2 固定预留)（lead 批准定夺）。
+                notional = min(
+                    budget * kelly_weights[k - 1] / Decimal(params.rung_count), budgets[k - 1]
+                )
+                if notional <= 0:
+                    budget_rejects += 1  # 凯利预算归零：网格无权自行扩预算
+                    return
+            else:
+                # 预留预算锚定时固定（初始权益×lev/5），TP 利润复利进权益但不改预留。
+                notional = budgets[k - 1]
             # qty 向下取整：保证名义 ≤ 预算（HALF_UP 可能把名义抬过预算，
             # 五档合计超帽发丝级拒掉最深档——预留保证语义下不允许）。
             qty = (notional / level).quantize(QTY_QUANT, rounding=ROUND_DOWN)
@@ -286,6 +412,10 @@ def run_sox_martin(
         cap = (params.equity if full else equity) * Decimal(str(params.max_total_leverage))
         if open_notional() + qty * level > cap:
             cap_rejects += 1
+            return
+        # v0.3 凯利进场门：已有名义 + 新档名义 ≤ 预算（与预留帽双重约束）。
+        if kelly and open_notional() + qty * level > budget:
+            budget_rejects += 1
             return
         pos = _Position(
             rung=f"down_{k}",
@@ -410,7 +540,91 @@ def run_sox_martin(
             mark_curve.append(equity)  # 强平那根记残值
             break
 
+        # --- v0.3 凯利层：基线/采样/预算更新/deepest-first 减仓（强平检查之后） ---
+        if kelly and anchor_index is not None:
+            if index == anchor_index:
+                # 锚定根收盘记基线（含顶档开局成交后的浮亏），此后每 interval 根采样。
+                prev_sample_mark = mark_equity
+                prev_sample_notional = total_notional
+            elif (
+                index > anchor_index
+                and (index - anchor_index) % params.sample_interval_bars == 0
+                and prev_sample_mark is not None
+            ):
+                sample_mark = mark_equity  # 减仓前采样（含全部库存浮亏，诚实口径）
+                sample_notional = total_notional
+                r = unit_r_sample(
+                    prev_sample_mark, sample_mark, prev_sample_notional, sample_notional, ref_equity
+                )
+                if r is not None:
+                    kelly_returns.append(r)
+                n = len(kelly_returns)
+                f_raw = empirical_kelly(kelly_returns)
+                f_used_now = kelly_f_used(
+                    f_raw,
+                    n,
+                    kelly_fraction=params.kelly_fraction,
+                    max_strategy_pct=params.max_strategy_pct,
+                    min_samples=params.min_samples,
+                )
+                budget = kelly_budget(
+                    ref_equity, n, f_used_now,
+                    min_samples=params.min_samples, warmup_pct=params.warmup_pct,
+                )
+                if f_raw == 0.0:
+                    kelly_zero_count += 1
+                derisk_closed = 0
+                if total_notional > budget * (Decimal("1") + Decimal(str(params.rebalance_buffer))):
+                    # 从 entry 最低档（最深）逐批 taker+滑点平到预算内（采样根收盘执行）。
+                    exit_px = _slip(close_d, "sell", params.slippage_bps)
+                    for pos in sorted(open_positions, key=lambda p: (p.entry, p.entry_index)):
+                        if open_notional() <= budget:
+                            break
+                        close_derisk(pos, bar, index, exit_px)
+                        derisk_closed += 1
+                    floating = sum(
+                        (p.qty * (close_d - p.entry) for p in open_positions), Decimal("0")
+                    )
+                    mark_equity = q_cash(equity + floating)
+                    total_notional = open_notional()
+                kelly_points.append(
+                    KellyPoint(
+                        bar_index=index,
+                        ts=bar_end,
+                        n_samples=n,
+                        f_raw=f_raw,
+                        f_used=f_used_now,
+                        budget=budget,
+                        mark_equity=sample_mark,
+                        notional=sample_notional,
+                        derisk_closed=derisk_closed,
+                    )
+                )
+                # 基线推进到减仓后状态（下一区间不重复计已实现亏损）。
+                prev_sample_mark = mark_equity
+                prev_sample_notional = total_notional
+
         mark_curve.append(mark_equity)
+
+        # --- v0.3 可选层：EMA 递推（当根收盘完成后）+ reanchor（只上移，样本延续） ---
+        if ema_needed:
+            c = float(bar.close)
+            ema_fast_val = ema_update(ema_fast_val, c, params.ema_fast)
+            ema_slow_val = ema_update(ema_slow_val, c, params.ema_slow)
+            ema_close = c
+            ema_bars_seen += 1
+        if (
+            params.reanchor
+            and full
+            and anchor_price is not None
+            and not open_positions
+            and close_d > anchor_price
+            and trend_healthy(ema_fast_val, ema_slow_val, ema_close, ema_bars_seen, params.ema_slow)
+        ):
+            # 空仓 + 趋势健康 + 现价高于锚 → 锚上移重建梯；预算/凯利样本/采样节奏延续。
+            anchor_price = close_d
+            levels = anchored_rungs(anchor_price, params.ladder_fractions)
+            reanchors += 1
 
     open_inventory: OpenInventory | None = None
     if liquidation is None and open_positions:
@@ -448,6 +662,13 @@ def run_sox_martin(
         anchor_price=anchor_price,
         rung_levels=levels,
         rung_budgets=budgets,
+        budget_rejects=budget_rejects,
+        gate_rejects=gate_rejects,
+        kelly_points=tuple(kelly_points),
+        kelly_zero_count=kelly_zero_count,
+        reanchors=reanchors,
+        final_budget=budget if kelly else None,
+        final_f_used=f_used_now if kelly else None,
     )
 
 
@@ -482,6 +703,7 @@ def run_stored_sox_martin(
 
 __all__ = [
     "FundingEvent",
+    "KellyPoint",
     "LiquidationEvent",
     "OpenInventory",
     "SoxMartinResult",

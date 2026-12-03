@@ -1,8 +1,10 @@
-"""SOX 做多马丁网格的文字结果与扫描表（v0.1 tp_widths×杠杆 / v0.2 tp_pct×杠杆）。
+"""SOX 做多马丁网格的文字结果与扫描表（v0.1/v0.2 tp×杠杆 / v0.3 凯利预算层）。
 
 马丁专用口径：**必须同时报已实现曲线和标记曲线**。已实现只平盈利单，永远漂亮；
 标记含浮亏，是真实风险。两条曲线的差就是马丁的幻觉来源。
 v0.2 报告标注版本 + 锚定价 P0 + 固定档位表（价格/预留预算/qty/TP）。
+v0.3 加凯利预算曲线关键点、f_used 末值、凯利归零次数、budget_rejects、derisk 次数/
+已实现亏损、标记 Calmar（年化收益/标记最大回撤，按 10m bar 数年化）。
 """
 
 from __future__ import annotations
@@ -15,6 +17,25 @@ from dataprice.strategy.sox_martin.backtest import SoxMartinResult
 from dataprice.strategy.sox_martin.grid import tp_price
 from dataprice.strategy.sox_martin.params import SoxMartinParams, evaluated_params
 
+# 10m bar 年化：365×24×6 = 52560 根/年。
+BARS_PER_YEAR = 365 * 24 * 6
+
+
+def mark_calmar(result: SoxMartinResult) -> tuple[float, float | None]:
+    """标记口径年化收益与 Calmar（年化收益/标记最大回撤）。
+
+    年化按 10m bar 数：(末标记/初始)^(52560/处理bar数) − 1。末标记≤0 或 bar 数 0 →
+    年化 None；标记回撤 0 → Calmar None（无回撤不定义）。
+    """
+    n = len(result.mark_curve)
+    if n <= 0 or result.initial_equity <= 0 or result.final_mark_equity <= 0:
+        return 0.0, None
+    total = float(result.final_mark_equity / result.initial_equity)
+    annual = total ** (BARS_PER_YEAR / n) - 1.0
+    dd = _max_drawdown(result.mark_curve)
+    calmar = annual / dd if dd > 0 else None
+    return annual, calmar
+
 
 def format_sox_martin_report(
     result: SoxMartinResult, params: SoxMartinParams | None = None, *, freq: str = "10m"
@@ -23,6 +44,7 @@ def format_sox_martin_report(
     trades = result.trades
     tp_trades = [t for t in trades if t.reason == "target"]
     liq_trades = [t for t in trades if t.reason == "liquidation"]
+    derisk_trades = [t for t in trades if t.reason == "derisk"]
     count = len(trades)
     wins = sum(1 for t in trades if t.pnl > 0)
     tp_pnl = q_cash(sum((t.pnl for t in tp_trades), Decimal("0")))
@@ -67,12 +89,21 @@ def format_sox_martin_report(
             f"TP = entry × (1 + {params.tp_pct:g})（冻结，maker）；开盘跳空穿 TP 按 TP 价。"
             f"成本护栏：TP 距离 ≥ {params.cost_multiple:g}×(maker+maker)×entry。"
         )
-        size_text = (
-            f"尺寸：每档预算 = 初始权益 × {params.max_total_leverage:g} / {params.rung_count}"
-            f"（锚定时固定，TP 利润复利进权益但不改预留预算）；qty = 档预算/档位价（向下取整，深档同币量更大）；"
-            f"总名义帽 = 初始权益（锚定时）× {params.max_total_leverage:g}（固定，预留保证："
-            f"资金费/浮亏造成的权益微降不拒预留档；强平检查仍用当前标记权益）。"
-        )
+        if params.kelly_enabled:
+            size_text = (
+                f"尺寸（凯利开启）：每档名义 = min(当前凯利预算 × 权重/{params.rung_count}, 固定预留 "
+                f"初始权益×{params.max_total_leverage:g}/{params.rung_count})；qty = 名义/档位价（向下取整）；"
+                f"权重均值 1（weight_decay={params.weight_decay:g}，顶档最大深档衰减）；"
+                f"总名义帽 = 初始权益×{params.max_total_leverage:g}（预留上限）与凯利预算双重约束；"
+                f"强平检查仍用当前标记权益。"
+            )
+        else:
+            size_text = (
+                f"尺寸：每档预算 = 初始权益 × {params.max_total_leverage:g} / {params.rung_count}"
+                f"（锚定时固定，TP 利润复利进权益但不改预留预算）；qty = 档预算/档位价（向下取整，深档同币量更大）；"
+                f"总名义帽 = 初始权益（锚定时）× {params.max_total_leverage:g}（固定，预留保证："
+                f"资金费/浮亏造成的权益微降不拒预留档；强平检查仍用当前标记权益）。"
+            )
     else:
         anchor_text = (
             f"通道 mid/width = SMA{params.length} 前移一根（无前视）；买档 down_1..down_{params.rung_count}，"
@@ -90,9 +121,14 @@ def format_sox_martin_report(
         )
     rung_table: list[str] = []
     if params.range_mode == "full" and result.rung_levels:
+        table_title = (
+            "固定档位表（预留预算为参考上限；凯利开启时实际每档名义=min(当前预算×权重/5, 预留)）："
+            if params.kelly_enabled
+            else "固定档位表（预留预算锚定时固定）："
+        )
         rung_table = [
             "",
-            "固定档位表（预留预算锚定时固定）：",
+            table_title,
             "| 档位 | 价格 | 预留预算 | qty | TP |",
             "| --- | ---: | ---: | ---: | ---: |",
         ]
@@ -120,8 +156,8 @@ def format_sox_martin_report(
         (
             f"{freq} {result.bars} 根（处理 {result.processed_bars}），"
             f"{result.first_open:%Y-%m-%d %H:%M} → {result.last_open:%Y-%m-%d %H:%M}。"
-            f"平仓 {count}（TP {len(tp_trades)} / 强平 {len(liq_trades)}），"
-            f"帽拒 {result.cap_rejects}，成本护栏跳过 {result.cost_skips}。"
+            f"平仓 {count}（TP {len(tp_trades)} / 强平 {len(liq_trades)} / 减仓 {len(derisk_trades)}），"
+            f"帽拒 {result.cap_rejects}，预算拒 {result.budget_rejects}，成本护栏跳过 {result.cost_skips}。"
         ),
         "",
         "| 笔数 | 胜率 | TP净盈亏 | 平均盈利/单 | 已实现收益 | 标记收益 | 已实现最大回撤 | 标记最大回撤 |",
@@ -142,7 +178,77 @@ def format_sox_martin_report(
         liq_text,
         inv_text,
     ]
+    annual, calmar = mark_calmar(result)
+    calmar_text = "—" if calmar is None else f"{calmar:.3f}"
+    lines.append(
+        f"标记口径年化收益（按 10m bar 数 {len(result.mark_curve)} 根年化）：{annual:+.2%}；"
+        f"标记 Calmar（年化/标记最大回撤 {mark_dd:.2%}）：{calmar_text}。"
+    )
+    if params.kelly_enabled:
+        lines.extend(_kelly_block(result, params))
     return "\n".join(lines)
+
+
+def _kelly_block(result: SoxMartinResult, params: SoxMartinParams) -> list[str]:
+    """v0.3 凯利预算层报告：配置 + 预算曲线关键点 + 归零/拒档/减仓统计。"""
+    derisks = [t for t in result.trades if t.reason == "derisk"]
+    derisk_pnl = q_cash(sum((t.pnl for t in derisks), Decimal("0")))
+    pts = result.kelly_points
+    f_used_text = "—" if result.final_f_used is None else f"{result.final_f_used:.4f}"
+    budget_text = "—" if result.final_budget is None else f"{result.final_budget:.4f}"
+    opt = []
+    if params.weight_decay != 1.0:
+        opt.append(f"weight_decay={params.weight_decay:g}（顶档最大深档衰减）")
+    if params.gate_mode != "none":
+        opt.append(f"gate_mode={params.gate_mode}（EMA{params.ema_fast}≥EMA{params.ema_slow} 且 close≥EMA{params.ema_slow}，拒 {result.gate_rejects}）")
+    if params.reanchor:
+        opt.append(f"reanchor=True（重锚 {result.reanchors} 次）")
+    opt_text = "；可选层：" + "，".join(opt) if opt else "；可选层：默认（等权/无门/不重锚）"
+    lines = [
+        "",
+        (
+            f"凯利预算层：每 {params.sample_interval_bars} 根采样标记权益→unit_r→经验凯利"
+            f"（f∈[0,1] 步长 0.01）；f_used=min({params.max_strategy_pct:g}, f_raw×{params.kelly_fraction:g}×min(1,n/{2 * params.min_samples}))；"
+            f"n<{params.min_samples} 暖机预算=初始权益×{params.warmup_pct:g}；"
+            f"每档名义=min(预算×权重/{params.rung_count}, 固定预留)；进场门≤min(预算,预留帽)；"
+            f"名义>预算×{1 + params.rebalance_buffer:g} → deepest-first taker+滑点减仓{opt_text}。"
+        ),
+        (
+            f"凯利采样点 {len(pts)}；f_used 末值 {f_used_text}；末预算 {budget_text}；"
+            f"凯利归零（f_raw=0）{result.kelly_zero_count} 次；预算拒档 budget_rejects={result.budget_rejects}"
+            f"（帽拒 cap_rejects={result.cap_rejects}）。"
+        ),
+        (
+            f"减仓 derisk：{len(derisks)} 笔，已实现盈亏 {_signed(derisk_pnl)}"
+            f"（亏损笔 {sum(1 for t in derisks if t.pnl < 0)}）——已实现曲线不再 100% 胜率的诚实代价。"
+        ),
+    ]
+    if pts:
+        # 预算曲线关键点：首/暖机达标首点/最小/最大/末。
+        warm = next((p for p in pts if p.n_samples >= params.min_samples), None)
+        pmin = min(pts, key=lambda p: p.budget)
+        pmax = max(pts, key=lambda p: p.budget)
+        key = [pts[0]]
+        if warm is not None and warm is not pts[0]:
+            key.append(warm)
+        if pmin not in key:
+            key.append(pmin)
+        if pmax not in key:
+            key.append(pmax)
+        if pts[-1] not in key:
+            key.append(pts[-1])
+        lines.extend([
+            "",
+            "凯利预算曲线关键点：",
+            "| bar | 时刻(UTC) | n | f_raw | f_used | 预算 | 采样标记 | 采样名义 | 减仓笔 |",
+            "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for p in key:
+            lines.append(
+                f"| {p.bar_index} | {p.ts:%Y-%m-%d %H:%M} | {p.n_samples} | {p.f_raw:.2f} | "
+                f"{p.f_used:.4f} | {p.budget:.4f} | {p.mark_equity:.4f} | {q_cash(p.notional):.4f} | {p.derisk_closed} |"
+            )
+    return lines
 
 
 def format_martin_scan(rows: Sequence[dict]) -> str:
@@ -170,6 +276,34 @@ def format_martin_scan(rows: Sequence[dict]) -> str:
     return "\n".join(lines)
 
 
+def format_martin_kelly_scan(rows: Sequence[dict]) -> str:
+    """v0.3 变体对照表（文章 §9 基线纪律）。
+
+    rows 每项：window/variant/realized_ret/mark_ret/mark_dd/derisk_count/derisk_loss/
+    kelly_zero/trades/win_rate/liquidated(bool)。买入持有对照行 variant="买入持有"，
+    只填 realized_ret/mark_ret（=持有收益），其余统计置 None → 显示 "—"。
+    """
+    lines = [
+        "| 窗口 | 变体 | 已实现收益 | 标记收益 | 标记回撤 | derisk笔/亏损 | 凯利归零 | 笔数 | 胜率 | 强平 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ]
+    for r in rows:
+        if r.get("trades") is None:  # 买入持有对照
+            lines.append(
+                f"| {r['window']} | {r['variant']} | {r['realized_ret']:+.2%} | {r['mark_ret']:+.2%} | "
+                f"— | — | — | — | — | — |"
+            )
+            continue
+        dl = r.get("derisk_loss")
+        dl_text = _signed(q_cash(Decimal(str(dl)))) if dl is not None else "—"
+        lines.append(
+            f"| {r['window']} | {r['variant']} | {r['realized_ret']:+.2%} | {r['mark_ret']:+.2%} | "
+            f"{r['mark_dd']:.2%} | {r['derisk_count']}/{dl_text} | {r['kelly_zero']} | "
+            f"{r['trades']} | {r['win_rate']:.1%} | {'有' if r['liquidated'] else '无'} |"
+        )
+    return "\n".join(lines)
+
+
 def _max_drawdown(curve: Sequence[Decimal]) -> float:
     """权益曲线峰谷最大回撤，占峰值的比例。已实现/标记两条曲线各自计算。"""
     if not curve:
@@ -193,4 +327,4 @@ def _signed(value: Decimal) -> str:
     return text
 
 
-__all__ = ["format_martin_scan", "format_sox_martin_report"]
+__all__ = ["format_martin_kelly_scan", "format_martin_scan", "format_sox_martin_report", "mark_calmar"]

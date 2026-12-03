@@ -230,29 +230,32 @@ def main(argv: list[str] | None = None) -> None:
     grid.add_argument("--slippage-bps", type=float, default=None, help="不利滑点基点，默认 2")
     martin = sub.add_parser(
         "sox-martin-backtest",
-        help="用 10m 跑 SOX 做多马丁网格 v0.2（全范围预留网格；只做多、永不止损、每单独立 TP、全仓强平建模）",
+        help="用 10m 跑 SOX 做多马丁网格 v0.3（v0.2 全范围预留梯 + 凯利资金预算层 + 风控减仓层）",
         description=(
-            "SOX 做多马丁网格。v0.2（默认，全范围预留）：P0=交易窗口第一根 bar 收盘（固定不重锚），"
-            "档位 down_1..5 = P0×ladder_fractions（默认 0.2/0.4/0.6/0.8/1.0，覆盖 0→P0，顶档开局即成交），"
-            "不随中枢滚动；每档预算=初始权益×杠杆/5 锚定时固定（TP 利润复利进权益但不改预留），"
-            "qty=档预算/档位价（向下取整）；TP=entry×(1+tp_pct) 冻结（maker），TP 后同价重新武装（做T循环）；"
-            "总名义帽=初始权益（锚定时）×杠杆 固定（预留保证，权益微降不拒预留档）。"
+            "SOX 做多马丁网格。v0.3（默认）：v0.2 全范围预留梯（P0 锚定、档价 P0×fractions、"
+            "TP=entry×(1+tp_pct)、做T循环、预留帽）保留，上面加凯利预算层——每 144 根采样标记权益（含浮亏）"
+            "→unit_r→经验凯利 argmax mean(log(1+f×r))→f_used=min(0.5,f_raw×0.25×min(1,n/60))；"
+            "n<30 暖机预算=初始权益×0.10。凯利开启时每档名义=min(当前预算×权重/5,固定预留)，"
+            "进场门 已有+新档≤min(预算,预留帽)（预算拒档计 budget_rejects）；采样点名义>预算×1.10→"
+            "从最深档逐批 taker+滑点减仓（derisk，pnl 如实可负）。可选层：--weight-decay 0.85（顶档最大深档衰减）、"
+            "--gate-mode ema（EMA20≥EMA50 且 close≥EMA50 才许新档）、--reanchor（空仓+趋势健康锚上移重建梯）。"
+            "v0.2（--version v0.2）：凯利关闭，固定预留预算（初始权益×杠杆/5 锚定时固定）+预留保证帽，完整复现旧金样。"
             "v0.1（--version v0.1）：通道 SMA20 前移一根，买档=mid−k×width 随中枢滚动，"
             "TP=entry+tp_widths×width_at_entry，每档名义=当前权益×杠杆/5×马丁权重（复利），帽=当前权益×杠杆。"
-            "两版均无斜率门、无护栏、无 pause、永不止损；风控只剩总名义帽"
-            "和全仓强平（当前标记权益≤mmr×总名义→全部按收盘 taker+滑点强平，回测终止；v0.2 1x 构造上不触发）。"
-            "资金费逐时点计入已实现权益。报告双权益曲线：已实现（每笔平仓后）+ 标记（每根 bar，含浮亏），"
-            "v0.2 标注锚定价 P0+固定档位表。样本末未平记库存不强平。"
-            "参数锁在 sox_martin.evaluated_params()（v0.1 用 v01_params()）。命令行只覆盖 version/tp_pct/"
-            "tp_widths/max_leverage/martin_mult/mmr/fee/slippage/equity/窗口。"
+            "网格层无斜率门、无护栏、无 pause；风控=总名义帽+全仓强平（当前标记权益≤mmr×总名义→全部按收盘 "
+            "taker+滑点强平，回测终止；1x 构造上不触发）+v0.3 凯利预算门与 derisk。资金费逐时点计入已实现权益。"
+            "报告双权益曲线（已实现+标记）+v0.3 凯利预算曲线关键点/f_used 末值/归零次数/budget_rejects/derisk 统计/标记 Calmar。"
+            "参数锁在 sox_martin.evaluated_params()（v0.2/v0.1 用 v02_params()/v01_params()）。"
+            "命令行只覆盖 version/tp_pct/tp_widths/max_leverage/martin_mult/mmr/fee/slippage/equity/"
+            "kelly_fraction/weight_decay/gate_mode/reanchor/窗口。"
         ),
     )
     martin.add_argument("--symbol", default="SOXLUSDT-PERP")
     martin.add_argument(
         "--version",
-        choices=("v0.1", "v0.2"),
-        default="v0.2",
-        help="规则版本，默认 v0.2（全范围预留网格）；v0.1 复现通道档位+width TP 旧语义",
+        choices=("v0.1", "v0.2", "v0.3"),
+        default="v0.3",
+        help="规则版本，默认 v0.3（凯利预算层）；v0.2 全范围预留（凯利关闭）；v0.1 通道档位+width TP",
     )
     martin.add_argument("--start", default="2026-10-01", help="UTC 起始，包含该时刻。YYYY-MM-DD 或 ISO 时间。默认 2026-10-01")
     martin.add_argument("--end", help="UTC 结束，不包含该时刻。默认现在")
@@ -263,8 +266,12 @@ def main(argv: list[str] | None = None) -> None:
     martin.add_argument("--martin-mult", type=float, default=None, help="马丁加倍系数 m（深档权重 m^(k-1) 归一化），默认 1.0 等权")
     martin.add_argument("--mmr", type=float, default=None, help="维持保证金率（强平线），默认 0.005")
     martin.add_argument("--fee-maker", type=float, default=None, help="进场/TP maker 费率，默认 0.0002")
-    martin.add_argument("--fee-taker", type=float, default=None, help="强平 taker 费率，默认 0.0005")
-    martin.add_argument("--slippage-bps", type=float, default=None, help="强平不利滑点基点，默认 2")
+    martin.add_argument("--fee-taker", type=float, default=None, help="强平/减仓 taker 费率，默认 0.0005")
+    martin.add_argument("--slippage-bps", type=float, default=None, help="强平/减仓不利滑点基点，默认 2")
+    martin.add_argument("--kelly-fraction", type=float, default=None, help="v0.3 分数凯利系数，默认 0.25（四分之一凯利）")
+    martin.add_argument("--weight-decay", type=float, default=None, help="v0.3 档位衰减权重，默认 1.0 等权；0.85=文章衰减（顶档最大深档递减）")
+    martin.add_argument("--gate-mode", choices=("none", "ema"), default=None, help="v0.3 趋势门，默认 none（纯马丁）；ema=EMA20≥EMA50 且 close≥EMA50 才许新档")
+    martin.add_argument("--reanchor", action="store_true", default=None, help="v0.3 空仓+趋势健康时锚上移现价重建梯（默认 False）")
     args = parser.parse_args(argv)
     if args.command == "bootstrap":
         from dataprice.bootstrap import bootstrap
@@ -641,6 +648,7 @@ def main(argv: list[str] | None = None) -> None:
         from dataprice.strategy.sox_martin.backtest import parse_time, run_stored_sox_martin
         from dataprice.strategy.sox_martin.params import evaluated_params as martin_evaluated_params
         from dataprice.strategy.sox_martin.params import v01_params as martin_v01_params
+        from dataprice.strategy.sox_martin.params import v02_params as martin_v02_params
         from dataprice.strategy.sox_martin.report import format_sox_martin_report
         from dataprice.timeutil import UTC
 
@@ -668,7 +676,20 @@ def main(argv: list[str] | None = None) -> None:
             martin_overrides["fee_taker"] = args.fee_taker
         if args.slippage_bps is not None:
             martin_overrides["slippage_bps"] = args.slippage_bps
-        martin_base = martin_v01_params() if args.version == "v0.1" else martin_evaluated_params()
+        if args.kelly_fraction is not None:
+            martin_overrides["kelly_fraction"] = args.kelly_fraction
+        if args.weight_decay is not None:
+            martin_overrides["weight_decay"] = args.weight_decay
+        if args.gate_mode is not None:
+            martin_overrides["gate_mode"] = args.gate_mode
+        if args.reanchor is not None:
+            martin_overrides["reanchor"] = args.reanchor
+        if args.version == "v0.1":
+            martin_base = martin_v01_params()
+        elif args.version == "v0.2":
+            martin_base = martin_v02_params()
+        else:
+            martin_base = martin_evaluated_params()
         martin_params = replace(martin_base, **martin_overrides)
         try:
             martin_result = run_stored_sox_martin(

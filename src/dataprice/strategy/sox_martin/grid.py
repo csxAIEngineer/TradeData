@@ -15,6 +15,10 @@ full 模式 k=1 是最深档（fractions 递增），权重按深度反向取（
 
 成本护栏与 sox_grid 不同：这里比较的是 **TP 距离**（channel: tp_widths×width_at_entry；
 full: entry×tp_pct）≥ cost_multiple×(maker+maker)×entry，不满足该档不挂。
+
+v0.3 新增：``rung_weights``/``budget_rung_notionals``（凯利预算按权重拆到各档，
+weight_decay<1 顶档最大深档递减）；``ema_update``/``trend_healthy``（可选 ema 门与
+reanchor 的趋势健康判定，递推只用 ≤t 收盘）。
 """
 
 from __future__ import annotations
@@ -60,16 +64,88 @@ def anchored_rungs(p0: Decimal, fractions: Sequence[float]) -> tuple[Decimal, ..
 
 
 def full_budgets(
-    equity: Decimal, leverage: float, rung_count: int, mult: float = 1.0
+    equity: Decimal,
+    leverage: float,
+    rung_count: int,
+    mult: float = 1.0,
+    weight_decay: float = 1.0,
 ) -> tuple[Decimal, ...]:
-    """v0.2 每档预留预算 = 初始权益 × leverage / rung_count × 马丁权重，锚定时固定。
+    """v0.2 每档预留预算 = 初始权益 × leverage / rung_count × 权重，锚定时固定。
 
     TP 利润复利进权益但不改预留预算（保守预留语义）。m=1 等权（每档 20%）；
     m>1 时深档（k 小）拿大权重——与 channel 模式 k 大权重大的方向相反，按深度对齐。
+    weight_decay<1（v0.3 可选）：raw_k = (m×decay)^(rung_count−k)，顶档（k 大）权重
+    最大、深档递减（文章明确拒绝马丁加倍），归一化均值 1。decay=1 走原路径一字不动。
     """
-    weights = martin_weights(mult, rung_count)
+    if not 0 < weight_decay <= 1:
+        raise ValueError("weight_decay 必须在 (0, 1] 内")
     base = equity * Decimal(str(leverage)) / Decimal(rung_count)
-    return tuple(base * weights[rung_count - k] for k in range(1, rung_count + 1))
+    if weight_decay == 1.0:
+        weights = martin_weights(mult, rung_count)
+        return tuple(base * weights[rung_count - k] for k in range(1, rung_count + 1))
+    factor = Decimal(str(mult)) * Decimal(str(weight_decay))
+    raw = [factor ** (rung_count - k) for k in range(1, rung_count + 1)]
+    total = sum(raw)
+    return tuple(base * (w * Decimal(rung_count) / total) for w in raw)
+
+
+def rung_weights(mult: float, weight_decay: float, rung_count: int) -> tuple[Decimal, ...]:
+    """full 模式每档权重（归一化均值 1，Σw = rung_count）。
+
+    raw_k = (mult×weight_decay)^(rung_count−k)：k=1 最深档指数最大，k=rung_count
+    顶档指数 0。mult=1/decay=1 → 全 1 等权；decay=0.85 → 顶档最大深档递减（文章口径）；
+    mult>1 → 深档加倍（传统马丁，默认不启用）。凯利预算按此权重拆分到各档。
+    """
+    if rung_count < 1:
+        raise ValueError("rung_count 至少为 1")
+    if mult < 1:
+        raise ValueError("martin_mult 至少为 1")
+    if not 0 < weight_decay <= 1:
+        raise ValueError("weight_decay 必须在 (0, 1] 内")
+    factor = Decimal(str(mult)) * Decimal(str(weight_decay))
+    raw = [factor ** (rung_count - k) for k in range(1, rung_count + 1)]
+    total = sum(raw)
+    return tuple(w * Decimal(rung_count) / total for w in raw)
+
+
+def budget_rung_notionals(
+    budget: Decimal, rung_count: int, mult: float = 1.0, weight_decay: float = 1.0
+) -> tuple[Decimal, ...]:
+    """v0.3 凯利模式每档名义 = 当前预算 × w_k / rung_count（权重均值 1 → 合计=预算）。
+
+    文章 §5：凯利管总预算，层资金按权重在预算内拆分（暖机 10% 也拆到五层，
+    消除「固定预留 > 暖机预算 → 永久空仓 → 无样本」死锁）。引擎再对每档取
+    min(此值, v0.2 固定预留预算) 保证不超预留。
+    """
+    weights = rung_weights(mult, weight_decay, rung_count)
+    return tuple(budget * w / Decimal(rung_count) for w in weights)
+
+
+def ema_update(prev: float | None, close: float, period: int) -> float:
+    """EMA 递推：α=2/(period+1)，首根用收盘种子。只用 ≤t 的收盘，无前视。"""
+    if period < 1:
+        raise ValueError("EMA 周期至少为 1")
+    if prev is None:
+        return close
+    alpha = 2.0 / (period + 1.0)
+    return alpha * close + (1.0 - alpha) * prev
+
+
+def trend_healthy(
+    ema_fast: float | None,
+    ema_slow: float | None,
+    close: float | None,
+    bars_seen: int,
+    slow_period: int,
+) -> bool:
+    """趋势健康 = FastEMA ≥ SlowEMA 且 Close ≥ SlowEMA；暖机不足（<slow_period 根）视为不健康。
+
+    引擎在 bar t 的进场判定用 t−1 收盘后的 EMA 状态（避免 bar 内前视）；
+    reanchor 在 bar t 收盘判定可用当根收盘（重建只影响后续 bar）。
+    """
+    if bars_seen < slow_period or ema_fast is None or ema_slow is None or close is None:
+        return False
+    return ema_fast >= ema_slow and close >= ema_slow
 
 
 def tp_cost_guard_ok(tp_dist: Decimal, entry: Decimal, *, cost_multiple: float, fee_maker: float) -> bool:
@@ -86,12 +162,16 @@ def tp_price(entry: Decimal, tp_dist: Decimal) -> Decimal:
 __all__ = [
     "ChannelPoint",
     "anchored_rungs",
+    "budget_rung_notionals",
     "buy_rung",
     "channel_series",
+    "ema_update",
     "entry_crosses",
     "full_budgets",
     "martin_weights",
+    "rung_weights",
     "segments",
     "tp_cost_guard_ok",
     "tp_price",
+    "trend_healthy",
 ]

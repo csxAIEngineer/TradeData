@@ -1,4 +1,6 @@
-"""sox_martin v0.2（全范围预留网格）锁定参数下的逐笔金样。不连接数据库。
+"""sox_martin v0.2（全范围预留网格）锁定参数下的逐笔金样（v02_params() 构造，
+冻结值一字不动）。不连接数据库。v0.3 升级后 evaluated_params() 已是凯利开启；
+本金样全部用 v02_params() 预设（凯利关闭）复现 v0.2 语义。
 
 合成 10m 序列（固定种子）覆盖用户指定的核心场景：
 - 暖机（0..59）：平台 100；
@@ -26,7 +28,7 @@ from decimal import Decimal
 
 from dataprice.strategy.candles import Candle
 from dataprice.strategy.sox_martin.backtest import FundingEvent, run_sox_martin
-from dataprice.strategy.sox_martin.params import SoxMartinParams, evaluated_params
+from dataprice.strategy.sox_martin.params import v02_params
 from dataprice.timeutil import UTC
 
 GOLDEN_V02_BARS = 520
@@ -161,7 +163,7 @@ def _freeze(trades) -> list[tuple]:
 def _run_default():
     bars = _golden_bars()
     return run_sox_martin(
-        bars, evaluated_params(), funding=_golden_funding(bars), trade_start=bars[60].open_ts
+        bars, v02_params(), funding=_golden_funding(bars), trade_start=bars[60].open_ts
     )
 
 
@@ -169,7 +171,7 @@ def _run_liquidation():
     bars = _golden_bars()
     return run_sox_martin(
         bars,
-        SoxMartinParams(max_total_leverage=2.0),
+        v02_params(max_total_leverage=2.0),
         funding=_golden_funding(bars),
         trade_start=bars[60].open_ts,
     )

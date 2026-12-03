@@ -1,4 +1,7 @@
-"""SOX 做多马丁网格 v0.2（full 全范围预留）单测。不连接数据库。
+"""SOX 做多马丁网格 v0.2（full 全范围预留，v02_params() 构造）单测。不连接数据库。
+
+v0.3 升级后 evaluated_params() 已是凯利开启；本文件全部用 v02_params() 预设
+（凯利关闭）复现 v0.2 语义。v0.3 单测见 test_sox_martin_v03.py。
 
 覆盖：锚定正确性（P0=窗口首根收盘）/ 固定档位不随 mid 滚动 / 预留预算固定（复利不改预留）/
 TP% 与跳空 / 深档重新武装做T循环 / 顶档开局成交 / 1x 永不强平 / lev2 强平仍触发 /
@@ -19,6 +22,7 @@ from dataprice.strategy.sox_martin.params import (
     SoxMartinParams,
     evaluated_params,
     v01_params,
+    v02_params,
 )
 from dataprice.timeutil import UTC
 
@@ -61,7 +65,7 @@ def test_anchor_is_first_trade_bar_close():
     """P0 = 交易窗口第一根 bar 收盘（不是开盘、不是暖机段价格），固定不重锚。"""
     bars = _flat(30)
     bars[10] = _bar(10, 100.0, 100.5, 89.5, 90.0)  # 窗口首根：开 100 收 90 → P0=90
-    result = run_sox_martin(bars, trade_start=bars[10].open_ts)
+    result = run_sox_martin(bars, v02_params(), trade_start=bars[10].open_ts)
     assert result.anchor_price == Decimal("90.000000")
     assert result.rung_levels == (
         Decimal("18.000000"), Decimal("36.000000"), Decimal("54.000000"),
@@ -85,7 +89,7 @@ def test_rungs_fixed_do_not_roll_with_mid():
     bars.append(_bar(33, 41.5, 41.7, 39.5, 40.2))  # 再下穿 40 → down_2 重新武装再进
     bars.append(_bar(34, 40.2, 42.5, 40.0, 42.2))  # 二次 TP=42
     bars += _flat(1, start=35, price=42.2)
-    result = run_sox_martin(bars, trade_start=bars[30].open_ts)
+    result = run_sox_martin(bars, v02_params(), trade_start=bars[30].open_ts)
     d2 = [t for t in result.trades if t.rung == "down_2"]
     assert len(d2) == 2
     assert d2[0].entry == d2[1].entry == Decimal("40.000000")
@@ -100,7 +104,7 @@ def test_rungs_fixed_do_not_roll_with_mid():
 def test_reserved_budget_fixed_despite_compounding():
     """TP 利润复利进权益，但预留预算锚定时固定：同档每次进场 qty 完全一致。"""
     bars = _bottom_cycle_bars(cycles=4)
-    result = run_sox_martin(bars, trade_start=bars[1].open_ts)
+    result = run_sox_martin(bars, v02_params(), trade_start=bars[1].open_ts)
     assert result.liquidation is None
     top = [t for t in result.trades if t.rung == "down_5"]
     assert len(top) == 4  # 每轮 dip 进、rally TP
@@ -117,14 +121,14 @@ def test_tp_pct_and_gap_through_tp():
     bars = [_bar(0, 100.0, 100.5, 99.5, 100.0)]
     bars.append(_bar(1, 100.0, 100.2, 19.5, 20.0))  # P0=20，顶档 20 进
     bars.append(_bar(2, 22.0, 22.5, 21.8, 22.2))  # 开盘 22 > TP 21
-    result = run_sox_martin(bars, trade_start=bars[1].open_ts)
+    result = run_sox_martin(bars, v02_params(), trade_start=bars[1].open_ts)
     assert len(result.trades) == 1
     trade = result.trades[0]
     assert trade.target == Decimal("21.000000")  # 20×1.05
     assert trade.exit == trade.target
     assert trade.exit_index == 2
     # tp_pct=0.10 → TP 22；同一序列开盘 22 恰好触及。
-    result10 = run_sox_martin(bars, SoxMartinParams(tp_pct=0.10), trade_start=bars[1].open_ts)
+    result10 = run_sox_martin(bars, v02_params(tp_pct=0.10), trade_start=bars[1].open_ts)
     assert result10.trades[0].target == Decimal("22.000000")
 
 
@@ -137,7 +141,7 @@ def test_deep_rung_rearms_at_same_price():
     bars.append(_bar(33, 21.2, 21.4, 19.6, 20.2))  # 再下穿 20 → down_1 再进
     bars.append(_bar(34, 20.2, 21.6, 20.0, 21.2))  # 再 TP
     bars += _flat(2, start=35, price=21.2)
-    result = run_sox_martin(bars, trade_start=bars[30].open_ts)
+    result = run_sox_martin(bars, v02_params(), trade_start=bars[30].open_ts)
     d1 = [t for t in result.trades if t.rung == "down_1"]
     assert len(d1) >= 2
     assert all(t.entry == Decimal("20.000000") for t in d1)
@@ -149,12 +153,12 @@ def test_top_rung_fills_at_window_open():
     """顶档 = P0：交易窗口第一根 bar 即成交（含 trade_start=None 从首根开始）。"""
     bars = _flat(31)
     bars.append(_bar(31, 100.0, 105.5, 99.8, 105.2))  # 上穿顶档 TP 105 → 平仓可见
-    result = run_sox_martin(bars, trade_start=bars[30].open_ts)
+    result = run_sox_martin(bars, v02_params(), trade_start=bars[30].open_ts)
     assert result.anchor_price == Decimal("100.000000")
     assert result.trades[0].rung == "down_5"
     assert result.trades[0].entry == Decimal("100.000000")
     assert result.trades[0].entry_index == 30
-    result0 = run_sox_martin(bars)
+    result0 = run_sox_martin(bars, v02_params())
     assert result0.trades[0].entry_index == 0
 
 
@@ -167,7 +171,7 @@ def test_1x_full_reservation_never_liquidates():
         c = max(0.5, o - 0.5)
         bars.append(_bar(i, o, o + 0.1, c - 0.1, c))
         price = c
-    result = run_sox_martin(bars, SoxMartinParams(max_total_leverage=1.0))
+    result = run_sox_martin(bars, v02_params(max_total_leverage=1.0))
     assert result.liquidation is None
     assert result.processed_bars == result.bars
     assert result.open_inventory is not None
@@ -185,7 +189,7 @@ def test_lev2_liquidation_still_triggers():
         c = max(0.5, o - 0.5)
         bars.append(_bar(i, o, o + 0.1, c - 0.1, c))
         price = c
-    result = run_sox_martin(bars, SoxMartinParams(max_total_leverage=2.0))
+    result = run_sox_martin(bars, v02_params(max_total_leverage=2.0))
     liq = result.liquidation
     assert liq is not None
     assert result.processed_bars < result.bars
@@ -205,7 +209,7 @@ def test_full_mode_reservation_guaranteed_despite_equity_drain():
     bars.append(_bar(30, 100.0, 100.2, 19.0, 20.0))  # 崩穿 80/60/40/20
     bars += _flat(3, start=31, price=20.0)
     funding = [FundingEvent(ts=bars[29].open_ts, rate=Decimal("0.05"), mark=Decimal("100"))]
-    result = run_sox_martin(bars, funding=funding)
+    result = run_sox_martin(bars, v02_params(), funding=funding)
     assert result.final_equity == Decimal("990.0000")  # 1000 − 0.05×2×100 < 初始
     assert result.cap_rejects == 0  # 预留保证：权益微降不拒预留档
     assert result.liquidation is None
@@ -225,7 +229,7 @@ def test_full_mode_qty_rounds_down_never_exceeds_budget():
     bars.append(_bar(1, 148.5, 148.6, 29.0, 30.0))  # 崩穿其余四档
     bars.append(_bar(2, 30.0, 156.5, 29.9, 156.0))  # 巨阳全部 TP，逐笔可见 qty
     bars += _flat(2, start=3, price=156.0)
-    result = run_sox_martin(bars)
+    result = run_sox_martin(bars, v02_params())
     assert result.anchor_price == Decimal("148.500000")
     assert result.cap_rejects == 0
     assert len(result.trades) == 5
@@ -241,7 +245,7 @@ def test_full_mode_qty_rounds_down_never_exceeds_budget():
 def test_cost_guard_skips_tiny_tp_pct():
     """tp_pct=0.001 < 4×(maker+maker)=0.0016 → 全档不挂，计 cost_skips。"""
     bars = _flat(35)
-    result = run_sox_martin(bars, SoxMartinParams(tp_pct=0.001))
+    result = run_sox_martin(bars, v02_params(tp_pct=0.001))
     assert result.trades == ()
     assert result.cost_skips >= 1
     assert result.open_inventory is None
@@ -250,8 +254,8 @@ def test_cost_guard_skips_tiny_tp_pct():
 def test_no_lookahead_prefix_equivalence_full():
     """full 模式前缀回测与全量在重叠段逐笔一致（锚定只用窗口首根收盘）。"""
     bars = _bottom_cycle_bars(cycles=4)
-    full = run_sox_martin(bars, trade_start=bars[1].open_ts)
-    prefix = run_sox_martin(bars[:6], trade_start=bars[1].open_ts)
+    full = run_sox_martin(bars, v02_params(), trade_start=bars[1].open_ts)
+    prefix = run_sox_martin(bars[:6], v02_params(), trade_start=bars[1].open_ts)
     overlap = [t for t in full.trades if t.entry_index < 5]
     assert _freeze(prefix.trades) == _freeze(overlap)
     assert prefix.mark_curve == full.mark_curve[:6]
@@ -272,13 +276,21 @@ def test_anchored_rungs_and_budgets_helpers():
 
 
 def test_v02_params_validation_and_presets():
-    assert evaluated_params().version == "v0.2"
-    assert evaluated_params().range_mode == "full"
-    assert evaluated_params().tp_pct == 0.05
-    assert evaluated_params().max_total_leverage == 1.0
-    assert evaluated_params().ladder_fractions == (0.2, 0.4, 0.6, 0.8, 1.0)
+    # v0.3 升级后 evaluated_params() 是凯利开启的 v0.3；v0.2 语义由 v02_params() 复现。
+    assert evaluated_params().version == "v0.3"
+    assert evaluated_params().kelly_enabled is True
+    assert v02_params().version == "v0.2"
+    assert v02_params().kelly_enabled is False
+    assert v02_params().range_mode == "full"
+    assert v02_params().tp_pct == 0.05
+    assert v02_params().max_total_leverage == 1.0
+    assert v02_params().ladder_fractions == (0.2, 0.4, 0.6, 0.8, 1.0)
+    assert v02_params().weight_decay == 1.0
+    assert v02_params().gate_mode == "none"
+    assert v02_params().reanchor is False
     assert v01_params().version == "v0.1"
     assert v01_params().range_mode == "channel"
+    assert v01_params().kelly_enabled is False
     assert v01_params(max_total_leverage=3.0).max_total_leverage == 3.0
     with pytest.raises(ValueError):
         SoxMartinParams(range_mode="bogus")
@@ -291,4 +303,4 @@ def test_v02_params_validation_and_presets():
     with pytest.raises(ValueError):
         SoxMartinParams(ladder_fractions=(0.2, 0.4, 0.6, 0.8, 1.2))  # 超出 (0,1]
     with pytest.raises(ValueError):
-        SoxMartinParams(version="v0.3")
+        SoxMartinParams(version="v0.4")
