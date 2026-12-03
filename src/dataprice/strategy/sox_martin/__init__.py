@@ -1,12 +1,12 @@
-"""SOX 做多马丁网格 v0.5（v0.4 架构 + 永久探针底仓 probe_pct + 敞口地板 exposure_floor）。
+"""SOX 做多马丁网格 v0.6（channel 局部跟价几何 + v0.5 凯利/探针/地板/guard 资金层）。
 
 契约 doc/sox_martin_v0.md。双权益曲线（已实现 + 逐 bar 标记）是报告的生命线。
-v0.5 修凯利单向陷阱门：过暖机后预算=ref×min(max_strategy_pct, max(f_used, probe_pct))
-恒>0 → 样本持续 → 正期望段可重新放大；unit_r 分母=max(avg_exposure, exposure_floor)。
-v0.4（guard 门 + ATR TP + 放宽冷启动 + reanchor，瘫痪对照）/v0.3（凯利预算层原默认）/
-v0.2（固定预留，凯利关闭）/v0.1（channel 档位 + width TP）语义由
-``v04_params()``/``v03_params()``/``v02_params()``/``v01_params()`` 预设完整复现
-（全部钉 probe_pct=0/exposure_floor=0）。
+v0.6 = 局部跟价档位（mid−k×width 每根重算，width TP）+ 凯利预算审批（每档名义=预算×w_k/5，
+进场门≤min(预算, 权益×lev3)，deepest-first derisk，预算恒≥探针 0.05）+ guard 日线护栏。
+v0.5（full + 探针底仓 + 敞口地板）/v0.4（guard + ATR TP + 放宽冷启动 + reanchor，瘫痪对照）/
+v0.3（凯利预算层原默认）/v0.2（固定预留，凯利关闭）/v0.1（channel 档位 + width TP，凯利关闭）
+语义由 ``v05_params()``/``v04_params()``/``v03_params()``/``v02_params()``/``v01_params()``
+预设完整复现（v0.1-v0.4 钉 probe_pct=0/exposure_floor=0；v0.2-v0.5 钉 full/lev1）。
 """
 
 from dataprice.strategy.sox_martin.backtest import (
@@ -25,6 +25,7 @@ from dataprice.strategy.sox_martin.params import (
     v02_params,
     v03_params,
     v04_params,
+    v05_params,
 )
 from dataprice.strategy.sox_martin.report import (
     format_martin_scan,
@@ -51,4 +52,5 @@ __all__ = [
     "v02_params",
     "v03_params",
     "v04_params",
+    "v05_params",
 ]

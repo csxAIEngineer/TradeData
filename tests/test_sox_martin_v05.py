@@ -5,7 +5,8 @@
   暖机语义不变 / probe=0 退回原语义 / f_used>probe 不受影响
 - exposure_floor 分母：小敞口不放大（分母=max(avg,floor)）/ 原始 avg<1e-6 仍跳过
   （地板不制造样本）/ floor=0 退回原行为 / 大敞口不受影响
-- 版本纪律：evaluated_params()=v0.5（0.05/0.10，其余同 v0.4）；
+- 版本纪律：v05_params()=v0.5（full + 0.05/0.10，其余同 v0.4；v0.6 升级后
+  evaluated_params() 已是 channel+凯利，本文件引擎测试改用 v05_params() 预设）；
   v01..v04 预设全部钉 probe_pct=0/exposure_floor=0
 - 恢复场景（引擎）：归零→探针维持样本→正期望→预算放大；v0.4 预设同序列瘫痪对照
 - probe=0/floor=0 引擎级退回 v0.4 语义（逐笔一致）
@@ -30,6 +31,7 @@ from dataprice.strategy.sox_martin.params import (
     v02_params,
     v03_params,
     v04_params,
+    v05_params,
 )
 from dataprice.timeutil import UTC
 
@@ -139,8 +141,10 @@ def test_exposure_floor_no_effect_on_large_exposure():
 
 
 def test_v05_defaults_and_old_presets_pin_zero():
-    p = evaluated_params()
+    # v0.6 升级后 evaluated_params() 是 v0.6 默认；v0.5 语义由 v05_params() 复现。
+    p = v05_params()
     assert p.version == "v0.5"
+    assert p.range_mode == "full" and p.max_total_leverage == 1.0
     assert p.probe_pct == 0.05 and p.exposure_floor == 0.10
     # 其余同 v0.4：guard/atr/0.30/10/0.50/reanchor。
     assert p.gate_mode == "guard" and p.tp_mode == "atr" and p.atr_tp_mult == 1.0
@@ -193,7 +197,7 @@ def _recovery_bars(cycles: int = 60) -> list[Candle]:
 def _recovery_params(**overrides):
     base = dict(sample_interval_bars=2, min_samples=2)
     base.update(overrides)
-    return evaluated_params(**base)
+    return v05_params(**base)
 
 
 def test_engine_recovery_probe_keeps_samples_and_budget_regrows():

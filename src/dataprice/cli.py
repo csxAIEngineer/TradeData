@@ -230,9 +230,17 @@ def main(argv: list[str] | None = None) -> None:
     grid.add_argument("--slippage-bps", type=float, default=None, help="不利滑点基点，默认 2")
     martin = sub.add_parser(
         "sox-martin-backtest",
-        help="用 10m 跑 SOX 做多马丁网格 v0.5（v0.4 架构 + 永久探针底仓 probe_pct + 敞口地板 exposure_floor）",
+        help="用 10m 跑 SOX 做多马丁网格 v0.6（channel 局部跟价几何 + v0.5 凯利/探针/地板/guard 资金层）",
         description=(
-            "SOX 做多马丁网格。v0.5（默认）：保留 v0.4 架构，修凯利单向陷阱门（归零→空仓→无样本→永久归零）："
+            "SOX 做多马丁网格。v0.6（默认）：局部跟价网格 + 凯利层（用户确认的正解）——"
+            "range_mode=channel：rung_k=mid−k×width 每根重算（跟价，v0.1 几何），"
+            "TP=entry+tp_widths×width_at_entry（冻结，默认 1.0，忽略 tp_mode）；"
+            "尺寸/进场门/derisk 走 v0.5 凯利预算：每档名义=预算×w_k/5（归一权重），"
+            "进场门 总名义+新档≤min(预算, 权益×max_total_leverage=3)，名义>预算×1.1→deepest-first derisk，"
+            "预算恒≥探针 probe_pct=0.05；exposure_floor=0.10/sample_interval=144/kelly_fraction=0.5/"
+            "min_samples=10/warmup_pct=0.30/max_strategy_pct=0.5；gate_mode=guard 日线护栏锁崩溃段新档。"
+            "无 SL；强平检查保留；channel 不需要 reanchor（mid 自然跟价，参数忽略）。"
+            "v0.5（--version v0.5）：full 全范围梯 + v0.4 架构，修凯利单向陷阱门（归零→空仓→无样本→永久归零）："
             "①probe_pct=0.05 永久探针底仓——过暖机后预算=参考权益×min(max_strategy_pct, max(f_used, probe_pct))，"
             "f_used=0 仍恒有小额敞口→样本持续→正期望段凯利重新放大（与文章「答案可以是零」有意偏离）；"
             "②exposure_floor=0.10 敞口地板——unit_r 分母=max(avg_exposure, 地板)，阻止小敞口噪声放大"
@@ -253,8 +261,8 @@ def main(argv: list[str] | None = None) -> None:
             "风控=总名义帽+全仓强平（当前标记权益≤mmr×总名义→全部按收盘 taker+滑点强平，回测终止；"
             "1x 构造上不触发）+凯利预算门与 derisk。资金费逐时点计入已实现权益。"
             "报告双权益曲线（已实现+标记）+凯利预算曲线关键点/f_used 末值/归零次数/budget_rejects/derisk 统计/标记 Calmar。"
-            "参数锁在 sox_martin.evaluated_params()（v0.4/v0.3/v0.2/v0.1 用 v04_params()/v03_params()/v02_params()/v01_params()，"
-            "旧预设全部钉 probe_pct=0/exposure_floor=0 完整复现）。"
+            "参数锁在 sox_martin.evaluated_params()（v0.5/v0.4/v0.3/v0.2/v0.1 用 v05_params()/v04_params()/v03_params()/v02_params()/v01_params()，"
+            "v0.1-v0.4 预设钉 probe_pct=0/exposure_floor=0，v0.2-v0.5 钉 full/lev1 完整复现）。"
             "命令行覆盖 version/tp_pct/tp_widths/max_leverage/martin_mult/mmr/fee/slippage/equity/"
             "kelly_fraction/weight_decay/gate_mode/tp_mode/warmup_pct/min_samples/atr_tp_mult/reanchor/"
             "probe_pct/exposure_floor/sample_interval_bars/窗口。"
@@ -263,17 +271,18 @@ def main(argv: list[str] | None = None) -> None:
     martin.add_argument("--symbol", default="SOXLUSDT-PERP")
     martin.add_argument(
         "--version",
-        choices=("v0.1", "v0.2", "v0.3", "v0.4", "v0.5"),
-        default="v0.5",
-        help="规则版本，默认 v0.5（v0.4 架构+探针底仓+敞口地板）；v0.4 guard 门+ATR TP+放宽冷启动+reanchor（瘫痪对照）；"
-        "v0.3 凯利预算层原默认；v0.2 全范围预留（凯利关闭）；v0.1 通道档位+width TP",
+        choices=("v0.1", "v0.2", "v0.3", "v0.4", "v0.5", "v0.6"),
+        default="v0.6",
+        help="规则版本，默认 v0.6（channel 局部跟价+凯利全套+guard，lev3）；v0.5 full+探针底仓+敞口地板；"
+        "v0.4 guard 门+ATR TP+放宽冷启动+reanchor（瘫痪对照）；"
+        "v0.3 凯利预算层原默认；v0.2 全范围预留（凯利关闭）；v0.1 通道档位+width TP（凯利关闭）",
     )
     martin.add_argument("--start", default="2026-10-01", help="UTC 起始，包含该时刻。YYYY-MM-DD 或 ISO 时间。默认 2026-10-01")
     martin.add_argument("--end", help="UTC 结束，不包含该时刻。默认现在")
     martin.add_argument("--equity", type=float, default=1000.0, help="初始权益，默认 1000")
     martin.add_argument("--tp-pct", type=float, default=None, help="v0.2 TP 百分比（扫描对象），默认 0.05")
     martin.add_argument("--tp-widths", type=float, default=None, help="v0.1 TP 宽度倍数（扫描对象），默认 1.0")
-    martin.add_argument("--max-leverage", type=float, default=None, help="总名义杠杆帽（扫描对象），默认 1.0")
+    martin.add_argument("--max-leverage", type=float, default=None, help="总名义杠杆帽（扫描对象），v0.6 默认 3.0（凯利预算是主约束）；v0.1-v0.5 预设 1.0")
     martin.add_argument("--martin-mult", type=float, default=None, help="马丁加倍系数 m（深档权重 m^(k-1) 归一化），默认 1.0 等权")
     martin.add_argument("--mmr", type=float, default=None, help="维持保证金率（强平线），默认 0.005")
     martin.add_argument("--fee-maker", type=float, default=None, help="进场/TP maker 费率，默认 0.0002")
@@ -670,6 +679,7 @@ def main(argv: list[str] | None = None) -> None:
         from dataprice.strategy.sox_martin.params import v02_params as martin_v02_params
         from dataprice.strategy.sox_martin.params import v03_params as martin_v03_params
         from dataprice.strategy.sox_martin.params import v04_params as martin_v04_params
+        from dataprice.strategy.sox_martin.params import v05_params as martin_v05_params
         from dataprice.strategy.sox_martin.report import format_sox_martin_report
         from dataprice.timeutil import UTC
 
@@ -727,6 +737,8 @@ def main(argv: list[str] | None = None) -> None:
             martin_base = martin_v03_params()
         elif args.version == "v0.4":
             martin_base = martin_v04_params()
+        elif args.version == "v0.5":
+            martin_base = martin_v05_params()
         else:
             martin_base = martin_evaluated_params()
         martin_params = replace(martin_base, **martin_overrides)

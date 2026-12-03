@@ -353,4 +353,6 @@ def test_params_validation():
     with pytest.raises(ValueError):
         SoxMartinParams(equity=Decimal("0"))
     assert evaluated_params().rung_count == 5
-    assert evaluated_params().max_total_leverage == 1.0
+    # v0.6 升级后 evaluated_params() 是 v0.6 默认（channel+凯利，lev3）；v0.1 语义由 v01_params() 复现。
+    assert evaluated_params().max_total_leverage == 3.0
+    assert v01_params().max_total_leverage == 1.0

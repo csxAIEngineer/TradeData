@@ -84,6 +84,21 @@ v0.5（契约 v0.5 章节，修凯利单向陷阱门，其余架构一字不动�
   敞口 → 样本持续 → 正期望段预算重新放大。probe_pct=0 退回原语义（旧预设钉 0）。
 - exposure_floor（敞口地板）：unit_r_sample 分母 = max(avg_exposure, exposure_floor)；
   原始 avg_exposure<1e-6 仍跳过（地板只用于非零样本的分母）。exposure_floor=0 退回原行为。
+
+v0.6（契约 v0.6 章节，局部跟价网格 + 凯利层：channel 几何 + v0.5 资金层）：
+- range_mode="channel" + kelly_enabled=True：档位 rung_k = mid−k×width 每根重算
+  （跟价，v0.1 几何一字不动），但尺寸/进场门/derisk 走凯利预算（v0.5 资金层）：
+  每档名义 = 预算×w_k/rung_count（channel 方向权重：k=1 顶档/k=N 最深档，
+  decay<1 顶档最大深档递减）；qty 向下取整保证名义≤预算（同 v0.2 预留口径，
+  避免 HALF_UP 发丝级超预算拒档）。
+- 进场门：总名义+新档 ≤ min(预算, 当前权益×max_total_leverage)（channel 帽仍是
+  当前权益×lev 复利收缩，v0.1 原样；v0.6 默认 lev=3，凯利预算是主约束）。
+- 采样基线：channel 无锚定根——用**交易窗口第一根 bar** 收盘记基线（与 full 锚定根
+  同语义），此后每 sample_interval_bars 根采样；unit_r/经验凯利/confidence/探针/
+  地板/derisk 全部复用 v0.5 路径。
+- TP = entry + tp_widths×width_at_entry（冻结，忽略 tp_mode）；guard 门/强平检查/
+  资金费/双曲线/末库存/无前视沿用。channel 不需要 reanchor（mid 自然跟价），
+  reanchor 参数在 channel 下忽略（reanchors 恒 0）。
 """
 
 from __future__ import annotations
@@ -110,6 +125,7 @@ from dataprice.strategy.sox_martin.grid import (
     anchored_rungs,
     atr_update,
     buy_rung,
+    channel_rung_weights,
     channel_series,
     ema_update,
     entry_crosses,
@@ -331,13 +347,29 @@ def run_sox_martin(
     budget_rejects = 0
     gate_rejects = 0
     reanchors = 0
-    # 凯利模式每档名义 = 当前预算×权重/5（权重均值1），再对每档取 min(固定预留)。
-    kelly_weights = (
-        rung_weights(params.martin_mult, params.weight_decay, params.rung_count) if kelly else ()
-    )
+    # 凯利模式每档名义 = 当前预算×权重/5（权重均值1）。full 再对每档取 min(固定预留)；
+    # v0.6 channel 无固定预留，权重按 channel 深度方向（k=1 顶档/k=N 最深档）。
+    if kelly:
+        kelly_weights = (
+            rung_weights(params.martin_mult, params.weight_decay, params.rung_count)
+            if full
+            else channel_rung_weights(params.martin_mult, params.weight_decay, params.rung_count)
+        )
+    else:
+        kelly_weights = ()
+    # v0.6 channel 采样基线：无锚定根，用交易窗口第一根 bar（与 full 锚定根同语义）。
+    sample_base_index: int | None = anchor_index
+    if kelly and not full:
+        for i, bar in enumerate(candles):
+            if trade_start is None or bar.open_ts >= trade_start:
+                sample_base_index = i
+                break
     # --- v0.3 可选 ema 门 / reanchor 的 EMA 状态（递推只用 ≤t 收盘） ---
     # v0.4：guard 模式的 reanchor 用护栏判定，不需要 EMA。
-    ema_needed = params.gate_mode == "ema" or (params.reanchor and params.gate_mode != "guard")
+    # v0.6：channel 忽略 reanchor（mid 自然跟价），不需要为它维护 EMA。
+    ema_needed = params.gate_mode == "ema" or (
+        params.reanchor and full and params.gate_mode != "guard"
+    )
     ema_fast_val: float | None = None
     ema_slow_val: float | None = None
     ema_close: float | None = None  # 最近一根**已完成** bar 的收盘
@@ -464,6 +496,14 @@ def run_sox_martin(
             # qty 向下取整：保证名义 ≤ 预算（HALF_UP 可能把名义抬过预算，
             # 五档合计超帽发丝级拒掉最深档——预留保证语义下不允许）。
             qty = (notional / level).quantize(QTY_QUANT, rounding=ROUND_DOWN)
+        elif kelly:
+            # v0.6 channel+凯利：每档名义 = 预算×w_k/5（归一权重，无固定预留）。
+            notional = budget * kelly_weights[k - 1] / Decimal(params.rung_count)
+            if notional <= 0:
+                budget_rejects += 1  # 凯利预算归零：网格无权自行扩预算
+                return
+            # qty 向下取整保证名义 ≤ 预算（同 v0.2/v0.3 口径，避免发丝级超预算拒档）。
+            qty = (notional / level).quantize(QTY_QUANT, rounding=ROUND_DOWN)
         else:
             notional = (
                 equity * Decimal(str(params.max_total_leverage)) / Decimal(params.rung_count) * weights[k - 1]
@@ -478,7 +518,8 @@ def run_sox_martin(
         if open_notional() + qty * level > cap:
             cap_rejects += 1
             return
-        # v0.3 凯利进场门：已有名义 + 新档名义 ≤ 预算（与预留帽双重约束）。
+        # v0.3 凯利进场门：已有名义 + 新档名义 ≤ 预算（full 与预留帽 / v0.6 channel
+        # 与当前权益×lev 帽双重约束，即 ≤ min(预算, 帽)）。
         if kelly and open_notional() + qty * level > budget:
             budget_rejects += 1
             return
@@ -606,14 +647,15 @@ def run_sox_martin(
             break
 
         # --- v0.3 凯利层：基线/采样/预算更新/deepest-first 减仓（强平检查之后） ---
-        if kelly and anchor_index is not None:
-            if index == anchor_index:
-                # 锚定根收盘记基线（含顶档开局成交后的浮亏），此后每 interval 根采样。
+        # v0.6：channel 用交易窗口第一根 bar 作基线（sample_base_index），full 用锚定根。
+        if kelly and sample_base_index is not None:
+            if index == sample_base_index:
+                # 基线根收盘记基线（full 含顶档开局成交后的浮亏），此后每 interval 根采样。
                 prev_sample_mark = mark_equity
                 prev_sample_notional = total_notional
             elif (
-                index > anchor_index
-                and (index - anchor_index) % params.sample_interval_bars == 0
+                index > sample_base_index
+                and (index - sample_base_index) % params.sample_interval_bars == 0
                 and prev_sample_mark is not None
             ):
                 sample_mark = mark_equity  # 减仓前采样（含全部库存浮亏，诚实口径）

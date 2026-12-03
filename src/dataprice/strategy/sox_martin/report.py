@@ -134,19 +134,44 @@ def format_sox_martin_report(
                 f"资金费/浮亏造成的权益微降不拒预留档；强平检查仍用当前标记权益）。"
             )
     else:
-        anchor_text = (
-            f"通道 mid/width = SMA{params.length} 前移一根（无前视）；买档 down_1..down_{params.rung_count}，"
-            f"路径下穿 maker 买入，每档一笔，TP 后重新武装需新下穿（做T循环）。"
-            f"无斜率门、无日线护栏、无 pause。"
-        )
+        if params.kelly_enabled:
+            # v0.6 channel + 凯利层：局部跟价几何 + v0.5 资金层。
+            gate_note = {
+                "none": "无门（纯马丁）。",
+                "ema": f"ema 门：EMA{params.ema_fast}≥EMA{params.ema_slow} 且 close≥EMA{params.ema_slow} 才许新档。",
+                "guard": (
+                    f"guard 门：日线 close<SMA{GUARD_SMA} 且 {GUARD_DRIFT_DAYS} 日漂移<0 锁全部新档"
+                    f"（只用已收完日线，不足 {GUARD_SMA} 根中性放行；拒 {result.gate_rejects}）。"
+                ),
+            }[params.gate_mode]
+            anchor_text = (
+                f"通道 mid/width = SMA{params.length} 前移一根（无前视）；买档 down_1..down_{params.rung_count} "
+                f"= mid − k×width **每根重算（局部跟价，v0.1 几何）**，路径下穿 maker 买入，每档一笔，"
+                f"TP 后重新武装需新下穿（做T循环）。{gate_note}"
+                f"channel 不需要 reanchor（mid 自然跟价，reanchor 参数忽略）。"
+            )
+            size_text = (
+                f"尺寸（凯利开启）：每档名义 = 当前凯利预算 × 权重/{params.rung_count}"
+                f"（channel 方向：k=1 顶档/k={params.rung_count} 最深档，weight_decay={params.weight_decay:g}，"
+                f"decay<1 顶档最大深档递减）；qty = 名义/档位价（向下取整）；"
+                f"进场门 总名义+新档 ≤ min(预算, 权益×{params.max_total_leverage:g})；"
+                f"名义>预算×{1 + params.rebalance_buffer:g} → deepest-first derisk；"
+                f"预算恒≥探针（probe_pct={params.probe_pct:g}）。强平检查仍用当前标记权益。"
+            )
+        else:
+            anchor_text = (
+                f"通道 mid/width = SMA{params.length} 前移一根（无前视）；买档 down_1..down_{params.rung_count}，"
+                f"路径下穿 maker 买入，每档一笔，TP 后重新武装需新下穿（做T循环）。"
+                f"无斜率门、无日线护栏、无 pause。"
+            )
+            size_text = (
+                f"尺寸：每档名义 = 权益 × {params.max_total_leverage:g} / {params.rung_count} × 归一化马丁权重"
+                f"（m={params.martin_mult:g}{'，等权' if params.martin_mult == 1 else '，深档加倍'}）；"
+                f"总名义帽 = 权益 × {params.max_total_leverage:g}（超限拒新档）；权益复利。"
+            )
         tp_text = (
             f"TP = entry + {params.tp_widths:g}×width_at_entry（冻结，maker）；开盘跳空穿 TP 按 TP 价。"
             f"成本护栏：TP 距离 ≥ {params.cost_multiple:g}×(maker+maker)×entry。"
-        )
-        size_text = (
-            f"尺寸：每档名义 = 权益 × {params.max_total_leverage:g} / {params.rung_count} × 归一化马丁权重"
-            f"（m={params.martin_mult:g}{'，等权' if params.martin_mult == 1 else '，深档加倍'}）；"
-            f"总名义帽 = 权益 × {params.max_total_leverage:g}（超限拒新档）；权益复利。"
         )
     rung_table: list[str] = []
     if params.range_mode == "full" and result.rung_levels:
@@ -240,11 +265,14 @@ def _kelly_block(result: SoxMartinResult, params: SoxMartinParams) -> list[str]:
             f"gate_mode=guard（日线 close<SMA{GUARD_SMA} 且 {GUARD_DRIFT_DAYS} 日漂移<0 锁新档，"
             f"只用已收完日线，拒 {result.gate_rejects}）"
         )
-    if params.tp_mode == "atr":
+    if params.tp_mode == "atr" and params.range_mode == "full":
         opt.append(f"tp_mode=atr（TP距离=max(pct×entry, ATR14×{params.atr_tp_mult:g})，冻结于成交）")
     if params.reanchor:
-        health = "护栏未锁" if params.gate_mode == "guard" else "趋势健康"
-        opt.append(f"reanchor=True（空仓+{health}锚上移，重锚 {result.reanchors} 次）")
+        if params.range_mode == "channel":
+            opt.append("reanchor 在 channel 下忽略（mid 自然跟价，无需重锚）")
+        else:
+            health = "护栏未锁" if params.gate_mode == "guard" else "趋势健康"
+            opt.append(f"reanchor=True（空仓+{health}锚上移，重锚 {result.reanchors} 次）")
     opt_text = "；可选层：" + "，".join(opt) if opt else "；可选层：默认（等权/无门/不重锚）"
     # v0.5 修复披露（probe/floor 非零才显示；旧预设报告一字不动）。
     v05_parts = []
@@ -260,13 +288,22 @@ def _kelly_block(result: SoxMartinResult, params: SoxMartinParams) -> list[str]:
             f"阻止小敞口噪声放大；原始 avg_exposure<1e-6 仍跳过）"
         )
     v05_text = "；v0.5 修复：" + "，".join(v05_parts) if v05_parts else ""
+    if params.range_mode == "channel":
+        size_gate_text = (
+            f"每档名义=预算×权重/{params.rung_count}（channel 跟价档位）；"
+            f"进场门≤min(预算, 权益×{params.max_total_leverage:g})"
+        )
+    else:
+        size_gate_text = (
+            f"每档名义=min(预算×权重/{params.rung_count}, 固定预留)；进场门≤min(预算,预留帽)"
+        )
     lines = [
         "",
         (
             f"凯利预算层：每 {params.sample_interval_bars} 根采样标记权益→unit_r→经验凯利"
             f"（f∈[0,1] 步长 0.01）；f_used=min({params.max_strategy_pct:g}, f_raw×{params.kelly_fraction:g}×min(1,n/{2 * params.min_samples}))；"
             f"n<{params.min_samples} 暖机预算=初始权益×{params.warmup_pct:g}；"
-            f"每档名义=min(预算×权重/{params.rung_count}, 固定预留)；进场门≤min(预算,预留帽)；"
+            f"{size_gate_text}；"
             f"名义>预算×{1 + params.rebalance_buffer:g} → deepest-first taker+滑点减仓{opt_text}{v05_text}。"
         ),
         (

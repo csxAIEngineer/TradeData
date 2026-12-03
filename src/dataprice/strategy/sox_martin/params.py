@@ -1,6 +1,21 @@
-"""SOX 做多马丁网格的锁死参数（当前 v0.5 凯利瘫痪修复层）。
+"""SOX 做多马丁网格的锁死参数（当前 v0.6 局部跟价网格 + 凯利层）。
 
 设计契约见 doc/sox_martin_v0.md。只做多、每单独立 TP、全仓强平建模。
+
+v0.6（局部跟价网格 + 凯利层，用户确认的正解）：凯利装错了几何——v0.2+ 全范围预留梯
+是崩溃捕捉器（牛市闲置），v0.1 局部跟价档位才是收入工具（牛市天天做T）。v0.6 把
+v0.5 的凯利/探针/地板/guard/derisk machinery 接到 channel 模式几何上：
+- range_mode="channel"：rung_k = mid − k×width 每根重算（跟价，v0.1 几何），
+  TP = entry + tp_widths×width_at_entry（冻结，默认 1.0，忽略 tp_mode）。
+- kelly_enabled=True（v0.5 全套）：每档名义 = 预算×w_k/5（归一权重，channel 方向
+  k=1 顶档/k=5 最深档，decay<1 顶档最大深档递减）；进场门 总名义+新档 ≤
+  min(预算, 权益×max_total_leverage=3)；名义>预算×1.1 → deepest-first derisk；
+  预算恒≥探针 probe_pct=0.05。exposure_floor=0.10、sample_interval=144、
+  kelly_fraction=0.5、min_samples=10、warmup_pct=0.30、max_strategy_pct=0.5。
+- gate_mode="guard"：日线护栏锁崩溃段新档（复用 sox_channel.daily_guard_map）。
+- channel 不需要 reanchor（mid 自然跟价）：reanchor 参数在 channel 下忽略。
+``v05_params()``/``v04_params()``/``v03_params()``/``v02_params()``/``v01_params()``
+预设完整复现旧版（v0.1=channel+凯利关；v0.2-v0.5=full+各自凯利配置）。
 
 v0.5（修凯利单向陷阱门，保留 v0.4 其余架构）：病灶——暖机后 f_raw=0 → 预算 0 →
 空仓 → avg_exposure<1e-6 无新样本 → f_raw 永远基于旧噪声样本 → 永久 0（BTC 实证
@@ -70,8 +85,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-SOX_MARTIN_VERSION = "v0.5"
-SOX_MARTIN_VERSIONS = ("v0.1", "v0.2", "v0.3", "v0.4", "v0.5")
+SOX_MARTIN_VERSION = "v0.6"
+SOX_MARTIN_VERSIONS = ("v0.1", "v0.2", "v0.3", "v0.4", "v0.5", "v0.6")
 RANGE_MODES = ("channel", "full")
 GATE_MODES = ("none", "ema", "guard")
 TP_MODES = ("pct", "atr")
@@ -85,14 +100,15 @@ ATR_PERIOD = 14
 
 @dataclass(frozen=True)
 class SoxMartinParams:
-    """全部数字。``evaluated_params`` 返回 v0.5 默认值（v0.4 架构 + probe_pct=0.05
-    + exposure_floor=0.10）；``v04_params``/``v03_params``/``v02_params``/``v01_params``
+    """全部数字。``evaluated_params`` 返回 v0.6 默认值（channel 局部跟价几何 +
+    v0.5 凯利全套 + guard 门 + max_total_leverage=3）；``v05_params`` 复现 v0.5
+    （full + probe/floor），``v04_params``/``v03_params``/``v02_params``/``v01_params``
     预设钉 probe_pct=0/exposure_floor=0，完整复现旧版。"""
 
     length: int = 20
     rung_count: int = 5
     tp_widths: float = 1.0
-    max_total_leverage: float = 1.0
+    max_total_leverage: float = 3.0  # v0.6 默认 3（凯利预算是主约束；旧预设钉 1.0）
     martin_mult: float = 1.0
     mmr: float = 0.005
     cost_multiple: float = 4.0
@@ -100,7 +116,7 @@ class SoxMartinParams:
     fee_taker: float = 0.0005
     slippage_bps: float = 2.0
     equity: Decimal = Decimal("1000")
-    range_mode: str = "full"
+    range_mode: str = "channel"  # v0.6 默认局部跟价几何（v0.2-v0.5 预设钉 "full"）
     ladder_fractions: tuple[float, ...] = DEFAULT_LADDER_FRACTIONS
     tp_pct: float = 0.05
     version: str = SOX_MARTIN_VERSION
@@ -115,7 +131,7 @@ class SoxMartinParams:
     # --- v0.3 可选层 / v0.4 默认开启 ---
     weight_decay: float = 1.0  # 1.0=等权；0.85=文章衰减权重（顶档最大深档递减，归一化均值1）
     gate_mode: str = "guard"  # v0.4 默认日线护栏门；"none"=纯马丁；"ema"=EMA20≥EMA50 且 close≥EMA50
-    reanchor: bool = True  # v0.4 默认开：空仓+门健康（guard=未锁/ema=趋势健康）锚上移重建梯
+    reanchor: bool = True  # v0.4 默认开：空仓+门健康锚上移重建梯；channel 模式忽略（mid 自然跟价）
     ema_fast: int = 20
     ema_slow: int = 50
     # --- v0.4 ATR TP（tp_mode="pct" 保留 v0.3 行为；channel 模式忽略 tp_mode） ---
@@ -188,18 +204,34 @@ class SoxMartinParams:
 
 
 def evaluated_params(**overrides: Any) -> SoxMartinParams:
-    """锁死的 v0.5 默认：v0.4 架构（guard 门 + ATR TP + 放宽冷启动 0.30/10/0.50 +
-    reanchor）保留，两项凯利瘫痪修复：
+    """锁死的 v0.6 默认：channel 局部跟价几何（v0.1）+ v0.5 凯利全套（保护）：
 
-    1. probe_pct=0.05（永久探针底仓）：过暖机后预算 = 参考权益 ×
-       min(max_strategy_pct, max(f_used, probe_pct))——f_used=0 时预算仍 50（ref 1000），
-       恒有小额敞口 → 凯利样本持续 → 正期望段预算可重新放大。暖机期语义不变。
-    2. exposure_floor=0.10（敞口地板）：unit_r 分母 = max(avg_exposure, 0.10)，
-       小敞口不再把日收益噪声放大 10×；原始 avg_exposure<1e-6 仍跳过。
-    其余同 v0.4：每档名义=min(预算×权重/5, 固定预留)，进场门已有+新档 ≤ min(预算, 预留帽)；
-    采样点名义>预算×1.10 → deepest-first derisk。probe_pct=0/exposure_floor=0 退回原语义。
+    - range_mode="channel"：rung_k = mid − k×width 每根重算（跟价），
+      TP = entry + tp_widths×width_at_entry（冻结，tp_widths=1.0，忽略 tp_mode）。
+    - kelly_enabled=True：每档名义 = 预算×w_k/5（归一权重）；进场门 总名义+新档 ≤
+      min(预算, 权益×max_total_leverage=3)；名义>预算×1.1 → deepest-first derisk。
+    - v0.5 全套：probe_pct=0.05（预算恒≥探针）、exposure_floor=0.10、
+      sample_interval=144、kelly_fraction=0.5、min_samples=10、warmup_pct=0.30、
+      max_strategy_pct=0.5。
+    - gate_mode="guard"：日线护栏锁崩溃段新档。无 SL；强平检查保留。
+    - channel 不需要 reanchor（mid 自然跟价）：reanchor 参数在 channel 下忽略。
     """
     return SoxMartinParams(**overrides)
+
+
+# v0.2-v0.5 几何钉（v0.6 数据类默认已是 channel/lev3；旧版全范围梯 + lev1 完整复现）。
+_FULL_LOCKED = dict(range_mode="full", max_total_leverage=1.0)
+
+
+def v05_params(**overrides: Any) -> SoxMartinParams:
+    """v0.5 预设：full 全范围梯 + v0.4 架构（guard/atr/0.30/10/0.50/reanchor）+
+    probe_pct=0.05/exposure_floor=0.10（凯利瘫痪修复），完整复现 v0.5 金样。
+
+    v0.5 金样与 v0.5 单测用它构造，冻结值一字不动。
+    """
+    base = dict(version="v0.5", **_FULL_LOCKED)
+    base.update(overrides)
+    return SoxMartinParams(**base)
 
 
 # v0.3 锁死值（预设复现旧金样；v0.4 数据类默认已放宽）。
@@ -217,7 +249,7 @@ def v04_params(**overrides: Any) -> SoxMartinParams:
 
     v0.4 金样与 v0.4 单测用它构造，冻结值一字不动。
     """
-    base = dict(version="v0.4", **_V05_OFF)
+    base = dict(version="v0.4", **_FULL_LOCKED, **_V05_OFF)
     base.update(overrides)
     return SoxMartinParams(**base)
 
@@ -228,7 +260,7 @@ def v03_params(**overrides: Any) -> SoxMartinParams:
 
     v0.3 金样与 v0.3 单测用它构造，冻结值一字不动。
     """
-    base = dict(version="v0.3", **_V03_LOCKED, **_V05_OFF)
+    base = dict(version="v0.3", **_FULL_LOCKED, **_V03_LOCKED, **_V05_OFF)
     base.update(overrides)
     return SoxMartinParams(**base)
 
@@ -240,7 +272,7 @@ def v02_params(**overrides: Any) -> SoxMartinParams:
     无门/无重锚/pct TP/等权，probe_pct=0/exposure_floor=0。
     v0.2 金样与旧单测用它构造，冻结值一字不动。
     """
-    base = dict(version="v0.2", kelly_enabled=False, **_V03_LOCKED, **_V05_OFF)
+    base = dict(version="v0.2", kelly_enabled=False, **_FULL_LOCKED, **_V03_LOCKED, **_V05_OFF)
     base.update(overrides)
     return SoxMartinParams(**base)
 
@@ -251,7 +283,10 @@ def v01_params(**overrides: Any) -> SoxMartinParams:
     每档名义 = 当前权益×lev/5×归一化马丁权重（复利）；TP = entry + tp_widths×width_at_entry。
     probe_pct=0/exposure_floor=0。v0.1 金样与旧单测用它构造，冻结值一字不动。
     """
-    base = dict(range_mode="channel", version="v0.1", kelly_enabled=False, **_V03_LOCKED, **_V05_OFF)
+    base = dict(
+        range_mode="channel", max_total_leverage=1.0, version="v0.1",
+        kelly_enabled=False, **_V03_LOCKED, **_V05_OFF,
+    )
     base.update(overrides)
     return SoxMartinParams(**base)
 
@@ -272,4 +307,5 @@ __all__ = [
     "v02_params",
     "v03_params",
     "v04_params",
+    "v05_params",
 ]

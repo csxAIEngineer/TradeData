@@ -112,6 +112,17 @@ def rung_weights(mult: float, weight_decay: float, rung_count: int) -> tuple[Dec
     return tuple(w * Decimal(rung_count) / total for w in raw)
 
 
+def channel_rung_weights(mult: float, weight_decay: float, rung_count: int) -> tuple[Decimal, ...]:
+    """v0.6 channel 模式凯利权重（归一化均值 1，Σw = rung_count）。
+
+    channel 几何 k=1 是顶档（mid−width，最浅）、k=rung_count 是最深档（与 full 相反）。
+    raw_k = (mult×weight_decay)^(k−1)：decay<1 顶档最大深档递减（文章口径），
+    mult>1 深档加倍（v0.1 马丁方向）。等价于 full ``rung_weights`` 按深度反转。
+    mult=1/decay=1 → 全 1 等权（v0.6 默认）。
+    """
+    return tuple(reversed(rung_weights(mult, weight_decay, rung_count)))
+
+
 def budget_rung_notionals(
     budget: Decimal, rung_count: int, mult: float = 1.0, weight_decay: float = 1.0
 ) -> tuple[Decimal, ...]:
@@ -197,6 +208,7 @@ __all__ = [
     "atr_update",
     "budget_rung_notionals",
     "buy_rung",
+    "channel_rung_weights",
     "channel_series",
     "ema_update",
     "entry_crosses",

@@ -1,6 +1,7 @@
 """sox_martin v0.5（永久探针底仓 probe_pct + 敞口地板 exposure_floor）锁定参数下的逐笔金样。
-不连接数据库。v0.5 默认 evaluated_params() 构造（probe_pct=0.05/exposure_floor=0.10，
-其余同 v0.4：guard/atr/0.30/10/0.50/reanchor）。
+不连接数据库。v0.6 升级后 evaluated_params() 已是 v0.6 默认（channel+凯利）；
+本金样改用 v05_params() 预设构造（full + probe_pct=0.05/exposure_floor=0.10，
+其余同 v0.4：guard/atr/0.30/10/0.50/reanchor），冻结值一字未动。
 
 合成 10m 序列（36 天 × 144 = 5184 根，无随机噪声，完全确定）覆盖契约 v0.5 验收场景：
 **崩溃凯利归零 → 探针底仓维持样本 → 行情转正样本改善 → 预算重新放大做T**。
@@ -31,7 +32,7 @@ from decimal import Decimal
 
 from dataprice.strategy.candles import Candle
 from dataprice.strategy.sox_martin.backtest import run_sox_martin
-from dataprice.strategy.sox_martin.params import evaluated_params, v04_params
+from dataprice.strategy.sox_martin.params import v04_params, v05_params
 from dataprice.timeutil import UTC
 
 GOLDEN_V05_BARS = 5184
@@ -281,7 +282,9 @@ def _freeze(trades) -> list[tuple]:
 
 
 def _run():
-    return run_sox_martin(_golden_bars(), evaluated_params())
+    # v0.6 升级后 evaluated_params() 已是 v0.6 默认；本金样用 v05_params() 预设构造，
+    # 冻结值一字不动。
+    return run_sox_martin(_golden_bars(), v05_params())
 
 
 def test_golden_v05_trades_under_locked_params():
