@@ -1,0 +1,7 @@
+{
+  "pairlists": [{ "method": "StaticPairList" }],
+  "exchange": {
+    "name": "okx",
+    "pair_whitelist": ["BTC/USDT:USDT"]
+  }
+}

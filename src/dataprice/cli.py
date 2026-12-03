@@ -156,6 +156,16 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="从 FRED 和 Yahoo 拉日频。拉不到就改用 --csv",
     )
+    ft = sub.add_parser(
+        "ft-import",
+        help="把 freqtrade feather 数据一次性迁入 ClickHouse（合约标的加 -PERP 后缀）",
+        description=(
+            "迁移 freqtrade user_data/data/binance/futures 下的 feather："
+            "futures → market.bars，mark → market.mark_bars，funding_rate → market.funding_rates。"
+            "幂等，坏行跳过。"
+        ),
+    )
+    ft.add_argument("--source", required=True, help="freqtrade futures 数据目录")
     args = parser.parse_args(argv)
     if args.command == "bootstrap":
         from dataprice.bootstrap import bootstrap
@@ -386,6 +396,22 @@ def main(argv: list[str] | None = None) -> None:
             )
         except KeyboardInterrupt:
             logging.info("监听已停止")
+    elif args.command == "ft-import":
+        from pathlib import Path
+
+        from dataprice.feed.ft_import import import_ft_data
+
+        try:
+            counts = import_ft_data(Path(args.source))
+        except (OSError, RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        logging.info(
+            "freqtrade 数据迁移完成: bars %s 行, mark %s 行, funding %s 行, 跳过坏行 %s",
+            counts["bars"],
+            counts["mark"],
+            counts["funding"],
+            counts["skipped"],
+        )
     elif args.command == "macro-backfill":
         from dataprice.strategy.sniper.fetch import fetch_macro_book
         from dataprice.strategy.sniper.macro_gate import parse_macro_csv

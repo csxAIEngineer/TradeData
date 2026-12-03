@@ -1,0 +1,14 @@
+{
+  "pairlists": [{ "method": "StaticPairList" }],
+  "exchange": {
+    "pair_whitelist": ["SOXL/USDT:USDT", "SOXS/USDT:USDT"]
+  },
+  "unfilledtimeout": {
+    "entry": 60,
+    "exit": 60,
+    "exit_timeout_count": 0,
+    "unit": "minutes"
+  },
+  "fee": 0.0002,
+  "position_stacking": true
+}

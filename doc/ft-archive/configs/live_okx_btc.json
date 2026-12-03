@@ -1,0 +1,25 @@
+{
+  "dry_run": false,
+  "initial_state": "running",
+  "max_open_trades": 12,
+  "stake_amount": "unlimited",
+  "tradable_balance_ratio": 0.99,
+  "fee": 0,
+  "position_stacking": true,
+  "pairlists": [
+    {
+      "method": "StaticPairList"
+    }
+  ],
+  "exchange": {
+    "name": "okx",
+    "pair_whitelist": [
+      "BTC/USDT:USDT",
+      "ETH/USDT:USDT",
+      "XAU/USDT:USDT"
+    ],
+    "api_key": "bc4d8004-8333-4281-bcf4-2961f45ce96c",
+    "secret": "25F6E3BEF6CBA29B3132B1ECFB554571",
+    "password": "Xuan95021500!"
+  }
+}

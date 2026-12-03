@@ -290,6 +290,58 @@ class MarketRepository:
             parameters={"version": version, "start": start, "end": end},
         )
 
+    def insert_mark_bars(self, frame: pd.DataFrame) -> int:
+        if frame.empty:
+            return 0
+        return self._insert_by_year("mark_bars", frame, "exchange_ts")
+
+    def insert_funding_rates(self, frame: pd.DataFrame) -> int:
+        if frame.empty:
+            return 0
+        return self._insert_by_year("funding_rates", frame, "exchange_ts")
+
+    def query_mark_bars(self, symbol: str, start: datetime, end: datetime) -> pd.DataFrame:
+        ensure_aware(start)
+        ensure_aware(end)
+        frame = self._client.query_df(
+            """
+            SELECT symbol, exchange_ts, open, high, low, close
+            FROM mark_bars FINAL
+            WHERE symbol = {symbol:String}
+              AND exchange_ts >= {start:DateTime64(9, 'UTC')}
+              AND exchange_ts < {end:DateTime64(9, 'UTC')}
+            ORDER BY exchange_ts
+            SETTINGS do_not_merge_across_partitions_select_final = 1
+            """,
+            parameters={
+                "symbol": symbol,
+                "start": _utc_naive(start),
+                "end": _utc_naive(end),
+            },
+        )
+        return _localize(frame)
+
+    def query_funding_rates(self, symbol: str, start: datetime, end: datetime) -> pd.DataFrame:
+        ensure_aware(start)
+        ensure_aware(end)
+        frame = self._client.query_df(
+            """
+            SELECT symbol, exchange_ts, funding_rate
+            FROM funding_rates FINAL
+            WHERE symbol = {symbol:String}
+              AND exchange_ts >= {start:DateTime64(9, 'UTC')}
+              AND exchange_ts < {end:DateTime64(9, 'UTC')}
+            ORDER BY exchange_ts
+            SETTINGS do_not_merge_across_partitions_select_final = 1
+            """,
+            parameters={
+                "symbol": symbol,
+                "start": _utc_naive(start),
+                "end": _utc_naive(end),
+            },
+        )
+        return _localize(frame)
+
     def delete_symbol(self, table: str, symbol: str) -> None:
         if table not in ("bars", "ticks", "quotes", "taker_flow"):
             raise ValueError(table)

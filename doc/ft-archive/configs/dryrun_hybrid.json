@@ -1,0 +1,17 @@
+{
+  "pairlists": [{ "method": "StaticPairList" }],
+  "max_open_trades": 12,
+  "dry_run_wallet": 1000,
+  "stake_amount": "unlimited",
+  "tradable_balance_ratio": 0.99,
+  "fee": 0,
+  "position_stacking": true,
+  "exchange": {
+    "name": "binance",
+    "pair_whitelist": [
+      "BTC/USDT:USDT",
+      "ETH/USDT:USDT",
+      "XAU/USDT:USDT"
+    ]
+  }
+}

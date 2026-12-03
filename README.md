@@ -46,6 +46,7 @@ make test
 | `make backfill` | 从 OKX 拉 BTC-USDT 的 30m 和 60m，写入 `market.bars` |
 | `make binance-backfill` | 从 Binance 现货拉 BTCUSDT 5m，并合成 10m |
 | `make soxl-backfill` | 拉 SOXLBUSDT/SOXSBUSDT 代币化 ETF 的 5m/30m/60m（5m 合成 10m） |
+| `dataprice ft-import` | 把 freqtrade feather 数据一次性迁入 ClickHouse（见下） |
 | `make flow-backfill` | 从 Binance USD-M 拉 30m 主动买卖量 |
 | `make backtest` | 用已入库 K 线跑 TPO + 当日 VWAP |
 | `make sniper-backtest` | 用 60m 和宏观门跑一击必杀 |
@@ -97,6 +98,15 @@ uv run dataprice sniper-watch --symbols SOXLBUSDT,SOXSBUSDT --interval 300 --mon
 ```
 
 每轮从 Binance REST 补已完成的 60m K 线（vision 文件要等 UTC 日结束才发布），再走与 `sniper-backtest` 相同的 stored view 评估宏观门、日线偏向、最近一根已完成 4H 的回踩和顺序单仓持仓。状态写到 `var/sniper-watch/<标的>.json`；空仓 + 门开 + 偏向匹配 + 回踩同时成立时打 WARNING。参数锁死 v0.1，只监听不下单。
+
+### freqtrade 迁移
+
+freqtrade 的数据和策略已迁入本仓库（freqtrade 目录可删除）：
+
+- **数据**：`uv run dataprice ft-import --source <freqtrade futures 数据目录>` 一次性迁入。合约标的加 `-PERP` 后缀（`BTC_USDT_USDT` → `BTCUSDT-PERP`），与现货 `BTCUSDT`/`SOXLBUSDT` 区分。futures K 线进 `market.bars`（1h 记 60m，4h 记 4h），标记价进 `market.mark_bars`，资金费进 `market.funding_rates`（005 迁移）。已迁入 BTC/ETH/SOL/XRP/BNB/XAU/XAG/SOXL/SOXS 九个合约标的，182 万根 K 线。
+- **策略源码归档**：`doc/ft-archive/strategies/`（channel v1_1、voltarget 变体、grid、hybrid、tsmom 及 ChannelDetect 研究组）；配置在 `doc/ft-archive/configs/`。
+- **回测结果/数据库/杠杆表归档**：`var/ft-archive/`（本地保存，不进版本库）。
+- channel 策略的原生移植在 `dataprice.strategy.channel`，验收标准是逐笔复现 freqtrade 导出结果。
 
 ## 代码分层
 

@@ -1,0 +1,27 @@
+{
+  "pairlists": [
+    {
+      "method": "StaticPairList"
+    }
+  ],
+  "exchange": {
+    "name": "binance",
+    "pair_whitelist": [
+      "BTC/USDT:USDT",
+      "ETH/USDT:USDT",
+      "XAU/USDT:USDT"
+    ]
+  },
+  "max_open_trades": 12,
+  "stake_amount": "unlimited",
+  "tradable_balance_ratio": 0.99,
+  "dry_run_wallet": 1000,
+  "fee": 0.0002,
+  "position_stacking": true,
+  "unfilledtimeout": {
+    "entry": 60,
+    "exit": 60,
+    "exit_timeout_count": 0,
+    "unit": "minutes"
+  }
+}

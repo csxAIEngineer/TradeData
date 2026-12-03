@@ -1,0 +1,6 @@
+{
+  "fee": 0.00025,
+  "exchange": {
+    "pair_whitelist": ["BTC/USDT:USDT"]
+  }
+}
