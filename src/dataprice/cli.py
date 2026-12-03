@@ -228,6 +228,31 @@ def main(argv: list[str] | None = None) -> None:
     grid.add_argument("--fee-maker", type=float, default=None, help="入场/止盈 maker 费率，默认 0.0002")
     grid.add_argument("--fee-taker", type=float, default=None, help="止损/end taker 费率，默认 0.0005")
     grid.add_argument("--slippage-bps", type=float, default=None, help="不利滑点基点，默认 2")
+    martin = sub.add_parser(
+        "sox-martin-backtest",
+        help="用 10m 跑 SOX 做多马丁网格 v0.1（只做多、永不止损、每单独立 TP、全仓强平建模）",
+        description=(
+            "SOX 做多马丁网格。通道 SMA20 前移一根，买档 down_1..5 路径下穿 maker 买入，"
+            "TP=entry+tp_widths×width_at_entry 冻结（maker），TP 后重新武装需新下穿（做T循环）。"
+            "无斜率门、无护栏、无 pause、永不止损；风控只剩总名义帽（权益×max_total_leverage）"
+            "和全仓强平（标记权益≤mmr×总名义→全部按收盘 taker+滑点强平，回测终止）。"
+            "每档名义=权益×杠杆/5×归一化马丁权重（m=1 等权），权益复利，资金费逐时点计入已实现权益。"
+            "报告双权益曲线：已实现（每笔平仓后）+ 标记（每根 bar，含浮亏）。样本末未平记库存不强平。"
+            "参数锁在 sox_martin.evaluated_params()。命令行只覆盖 tp_widths/max_leverage/martin_mult/"
+            "mmr/fee/slippage/equity/窗口。"
+        ),
+    )
+    martin.add_argument("--symbol", default="SOXLUSDT-PERP")
+    martin.add_argument("--start", default="2026-10-01", help="UTC 起始，包含该时刻。YYYY-MM-DD 或 ISO 时间。默认 2026-10-01")
+    martin.add_argument("--end", help="UTC 结束，不包含该时刻。默认现在")
+    martin.add_argument("--equity", type=float, default=1000.0, help="初始权益，默认 1000")
+    martin.add_argument("--tp-widths", type=float, default=None, help="TP 宽度倍数（扫描对象），默认 1.0")
+    martin.add_argument("--max-leverage", type=float, default=None, help="总名义杠杆帽（扫描对象），默认 1.0")
+    martin.add_argument("--martin-mult", type=float, default=None, help="马丁加倍系数 m（深档权重 m^(k-1) 归一化），默认 1.0 等权")
+    martin.add_argument("--mmr", type=float, default=None, help="维持保证金率（强平线），默认 0.005")
+    martin.add_argument("--fee-maker", type=float, default=None, help="进场/TP maker 费率，默认 0.0002")
+    martin.add_argument("--fee-taker", type=float, default=None, help="强平 taker 费率，默认 0.0005")
+    martin.add_argument("--slippage-bps", type=float, default=None, help="强平不利滑点基点，默认 2")
     args = parser.parse_args(argv)
     if args.command == "bootstrap":
         from dataprice.bootstrap import bootstrap
@@ -595,6 +620,50 @@ def main(argv: list[str] | None = None) -> None:
         except (RuntimeError, ValueError) as exc:
             parser.error(str(exc))
         for line in format_sox_grid_report(grid_result, grid_params).splitlines():
+            logging.info("%s", line)
+    elif args.command == "sox-martin-backtest":
+        from dataclasses import replace
+        from datetime import datetime
+        from decimal import Decimal
+
+        from dataprice.strategy.sox_martin.backtest import parse_time, run_stored_sox_martin
+        from dataprice.strategy.sox_martin.params import evaluated_params as martin_evaluated_params
+        from dataprice.strategy.sox_martin.report import format_sox_martin_report
+        from dataprice.timeutil import UTC
+
+        try:
+            start_at = parse_time(args.start)
+            end_at = parse_time(args.end) if args.end else datetime.now(UTC)
+            if start_at >= end_at:
+                raise ValueError("start 必须早于 end")
+        except ValueError as exc:
+            parser.error(str(exc))
+        martin_overrides: dict = {"equity": Decimal(str(args.equity))}
+        if args.tp_widths is not None:
+            martin_overrides["tp_widths"] = args.tp_widths
+        if args.max_leverage is not None:
+            martin_overrides["max_total_leverage"] = args.max_leverage
+        if args.martin_mult is not None:
+            martin_overrides["martin_mult"] = args.martin_mult
+        if args.mmr is not None:
+            martin_overrides["mmr"] = args.mmr
+        if args.fee_maker is not None:
+            martin_overrides["fee_maker"] = args.fee_maker
+        if args.fee_taker is not None:
+            martin_overrides["fee_taker"] = args.fee_taker
+        if args.slippage_bps is not None:
+            martin_overrides["slippage_bps"] = args.slippage_bps
+        martin_params = replace(martin_evaluated_params(), **martin_overrides)
+        try:
+            martin_result = run_stored_sox_martin(
+                symbol=args.symbol,
+                start=start_at,
+                end=end_at,
+                params=martin_params,
+            )
+        except (RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        for line in format_sox_martin_report(martin_result, martin_params).splitlines():
             logging.info("%s", line)
     else:
         parser.error(args.command)
