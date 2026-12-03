@@ -143,6 +143,10 @@ class LedgerRepository:
         )
 
     def record_order(self, event: OrderEvent) -> int:
+        """记下订单。``client_order_id`` 冲突时幂等返回已有 order_id，不抛错。
+
+        重试/重放的重复事件不再阻塞落盘；冲突事件携带的不同字段以先到的为准。
+        """
         account = self._account(event.account_code)
         strategy_id = self._strategy_id(event.strategy_code)
         row = self._conn.execute(
@@ -152,6 +156,7 @@ class LedgerRepository:
                 order_type, status, exchange_ts_ns, local_recv_ts_ns, ingest_ts_ns
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (client_order_id) DO NOTHING
             RETURNING order_id
             """,
             (
@@ -169,10 +174,20 @@ class LedgerRepository:
                 clock_ns(),
             ),
         ).fetchone()
-        assert row is not None
+        if row is None:
+            row = self._conn.execute(
+                "SELECT order_id FROM ledger.orders WHERE client_order_id = %s",
+                (event.client_order_id,),
+            ).fetchone()
+        if row is None:
+            raise LookupError(f"订单冲突却查不到: {event.client_order_id}")
         return int(row["order_id"])
 
     def record_fill(self, event: FillEvent) -> int:
+        """记下成交并更新持仓、资金、流水。同键成交幂等：只记一次，不重复动账。
+
+        去重键 ``(order_id, exchange_ts_ns, qty, price)`` 由 002_fill_dedup 唯一索引保证。
+        """
         order = self._conn.execute(
             """
             SELECT order_id, account_id
@@ -190,6 +205,7 @@ class LedgerRepository:
                 order_id, qty, price, fee, exchange_ts_ns, local_recv_ts_ns, ingest_ts_ns
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (order_id, exchange_ts_ns, qty, price) DO NOTHING
             RETURNING fill_id
             """,
             (
@@ -202,7 +218,18 @@ class LedgerRepository:
                 ingest_ts_ns,
             ),
         ).fetchone()
-        assert row is not None
+        if row is None:
+            existing = self._conn.execute(
+                """
+                SELECT fill_id FROM ledger.fills
+                WHERE order_id = %s AND exchange_ts_ns IS NOT DISTINCT FROM %s
+                  AND qty = %s AND price = %s
+                """,
+                (order["order_id"], event.exchange_ts_ns, event.qty, event.price),
+            ).fetchone()
+            if existing is None:
+                raise LookupError(f"成交冲突却查不到: {event.client_order_id}")
+            return int(existing["fill_id"])
         self._conn.execute(
             """
             INSERT INTO ledger.positions (account_id, symbol, qty, avg_cost)

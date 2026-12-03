@@ -22,17 +22,17 @@ def validate_panel(frame: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("exchange_ts 不能重复")
     if frame.index.name not in (None, "exchange_ts"):
         raise ValueError("索引名必须是 exchange_ts")
-    out = frame.copy()
-    out.index.name = "exchange_ts"
-    if out.columns.has_duplicates:
+    if frame.index.name != "exchange_ts":
+        frame = frame.rename_axis("exchange_ts")
+    if frame.columns.has_duplicates:
         raise ValueError("列名重复")
-    for column in out.columns:
+    for column in frame.columns:
         if not isinstance(column, str):
             raise ValueError(f"列名必须是字符串: {column!r}")
         require_name(column, "列")
-        if not pd.api.types.is_numeric_dtype(out[column]):
+        if not pd.api.types.is_numeric_dtype(frame[column]):
             raise ValueError(f"列 {column} 必须是数值")
-    return out
+    return frame
 
 
 def slice_as_of(frame: pd.DataFrame, decision_ts: pd.Timestamp | None) -> pd.DataFrame:

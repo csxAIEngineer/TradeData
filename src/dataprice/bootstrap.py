@@ -17,6 +17,25 @@ from dataprice.sqlutil import read_sql
 log = logging.getLogger(__name__)
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+# 与 001_ledger.sql / 001_market.sql 里的账本 DDL 一致，先幂等预建，
+# 让第一次运行也有账本可查。已发布的 001 不改。
+_PG_MIGRATIONS_DDL = """
+CREATE SCHEMA IF NOT EXISTS ledger;
+CREATE TABLE IF NOT EXISTS ledger.schema_migrations (
+    version     TEXT PRIMARY KEY,
+    applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+)
+"""
+_CH_MIGRATIONS_DDL = """
+CREATE TABLE IF NOT EXISTS {database}.schema_migrations
+(
+    version     String,
+    applied_at  DateTime64(3, 'UTC') DEFAULT now64(3)
+)
+ENGINE = ReplacingMergeTree(applied_at)
+ORDER BY version
+"""
+
 
 def bootstrap(settings: Settings | None = None) -> None:
     settings = settings or get_settings()
@@ -30,8 +49,15 @@ def bootstrap(settings: Settings | None = None) -> None:
 
 
 def apply_postgres(settings: Settings) -> None:
-    path = repo_root() / "sql" / "postgres" / "001_ledger.sql"
-    statements = read_sql(path)
+    """按文件名顺序应用迁移。先查 ledger.schema_migrations，已应用的整文件跳过。
+
+    账本表本身在 001 里建；这里先幂等预建，保证第一次也有账本可查。
+    """
+    paths = sorted(
+        path for path in (repo_root() / "sql" / "postgres").glob("*.sql") if path.is_file()
+    )
+    if not paths:
+        raise FileNotFoundError("sql/postgres 下没有迁移文件")
     with psycopg.connect(
         host=settings.postgres_host,
         port=settings.postgres_port,
@@ -40,13 +66,27 @@ def apply_postgres(settings: Settings) -> None:
         dbname=settings.postgres_db,
         connect_timeout=5,
     ) as conn:
-        for statement in statements:
-            try:
-                conn.execute(statement)
-            except Exception:
-                log.error("PostgreSQL 语句失败: %s", statement[:240])
-                raise
-    log.info("PostgreSQL 账本结构已应用 (%s 条语句)", len(statements))
+        conn.execute(_PG_MIGRATIONS_DDL)
+        for path in paths:
+            version = path.stem
+            found = conn.execute(
+                "SELECT 1 FROM ledger.schema_migrations WHERE version = %s", (version,)
+            ).fetchone()
+            if found is not None:
+                log.info("PostgreSQL 迁移已应用，跳过: %s", version)
+                continue
+            for statement in read_sql(path):
+                try:
+                    conn.execute(statement)
+                except Exception:
+                    log.error("PostgreSQL 语句失败 (%s): %s", version, statement[:240])
+                    raise
+            conn.execute(
+                "INSERT INTO ledger.schema_migrations (version) VALUES (%s) "
+                "ON CONFLICT (version) DO NOTHING",
+                (version,),
+            )
+            log.info("PostgreSQL 迁移已应用: %s", version)
 
 
 def apply_clickhouse(settings: Settings) -> None:
@@ -59,6 +99,7 @@ def apply_clickhouse(settings: Settings) -> None:
     # HTTP 连接不保留 USE，建表语句写全限定名，后续查询走目标库。
     client = _clickhouse(settings, database=database)
     try:
+        client.command(_CH_MIGRATIONS_DDL.format(database=database))
         paths = clickhouse_sql_files()
         if not paths:
             raise FileNotFoundError("sql/clickhouse 下没有迁移文件")
@@ -76,24 +117,27 @@ def clickhouse_sql_files() -> list[Path]:
 
 
 def _apply_clickhouse_file(client, path: Path, database: str) -> None:
+    """先查账本，已应用整文件跳过。未来的 ALTER 迁移不会被重复执行。"""
     version = path.stem
+    found = client.query(
+        "SELECT count() FROM schema_migrations WHERE version = {version:String}",
+        parameters={"version": version},
+    ).result_rows[0][0]
+    if found:
+        log.info("ClickHouse 迁移已应用，跳过: %s", version)
+        return
     statements = read_sql(path)
     for statement in statements:
-        qualified = statement.replace("market.", f"{database}.")
+        qualified = re.sub(r"\bmarket\.", f"{database}.", statement)
         try:
             client.command(qualified)
         except Exception:
             log.error("ClickHouse 语句失败 (%s): %s", version, qualified[:240])
             raise
-    found = client.query(
-        "SELECT count() FROM schema_migrations WHERE version = {version:String}",
+    client.command(
+        "INSERT INTO schema_migrations (version) VALUES ({version:String})",
         parameters={"version": version},
-    ).result_rows[0][0]
-    if not found:
-        client.command(
-            "INSERT INTO schema_migrations (version) VALUES ({version:String})",
-            parameters={"version": version},
-        )
+    )
     log.info("ClickHouse 迁移已应用: %s", version)
 
 

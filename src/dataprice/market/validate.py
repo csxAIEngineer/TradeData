@@ -15,6 +15,16 @@ def validate_bar(bar: Bar) -> Bar:
         raise ValueError(f"不支持的周期: {bar.freq}")
     _aware(bar.exchange_ts, "exchange_ts")
     _aware(bar.local_recv_ts, "local_recv_ts")
+    for name, value in (
+        ("open", bar.open),
+        ("high", bar.high),
+        ("low", bar.low),
+        ("close", bar.close),
+        ("volume", bar.volume),
+        ("amount", bar.amount),
+    ):
+        if not math.isfinite(value):
+            raise ValueError(f"{name} 必须是有限数")
     if bar.high < bar.low:
         raise ValueError("high 小于 low")
     if not (bar.low <= bar.open <= bar.high and bar.low <= bar.close <= bar.high):
@@ -32,6 +42,8 @@ def validate_tick(tick: Tick) -> Tick:
         raise ValueError(f"不支持的方向: {tick.side}")
     _aware(tick.exchange_ts, "exchange_ts")
     _aware(tick.local_recv_ts, "local_recv_ts")
+    if not (math.isfinite(tick.price) and math.isfinite(tick.volume)):
+        raise ValueError("price/volume 必须是有限数")
     if tick.price <= 0 or tick.volume < 0:
         raise ValueError("price/volume 不合法")
     return tick
