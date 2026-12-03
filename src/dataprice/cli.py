@@ -53,6 +53,19 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="5m、30m 或 60m（1h 会写成 60m）。可重复，默认 30m 和 60m",
     )
+    perp = sub.add_parser(
+        "perp-backfill",
+        help="从 Binance USD-M 合约拉 5m 写入 market.bars（标的加 -PERP），并合成 UTC 对齐的 10m",
+        description=(
+            "从 fapi.binance.com 按 startTime/endTime 分页拉合约 5m（只收已完成根），"
+            "合成 10m（两根 UTC 对齐的 5m，缺一半不生成），两档都写 market.bars。"
+            "标的加 -PERP 后缀（SOXLUSDT → SOXLUSDT-PERP）。幂等，不读 API key。"
+        ),
+    )
+    perp.add_argument("--symbol", required=True, help="Binance 合约标的，如 SOXLUSDT、SOXSUSDT")
+    perp.add_argument("--start", required=True, help="UTC 起始，包含该时刻。YYYY-MM-DD 或 ISO 时间")
+    perp.add_argument("--end", help="UTC 结束，不包含该时刻。默认现在")
+    perp.add_argument("--interval", default="5m", help="只支持 5m。10m 由完整的两根 5m 合成后一起写入")
     backtest = sub.add_parser(
         "backtest",
         help="用 market.bars 跑 TPO 价值区加当日 VWAP 收回",
@@ -168,14 +181,21 @@ def main(argv: list[str] | None = None) -> None:
     ft.add_argument("--source", required=True, help="freqtrade futures 数据目录")
     sox = sub.add_parser(
         "sox-channel-backtest",
-        help="用 60m 跑 SOX 通道震荡 v0.1（range 回归中轨 + trend 顺势 + 日线护栏）",
+        help="用 5m/10m/30m/60m 跑 SOX 通道震荡 v0.1（range 回归中轨 + trend 顺势 + 日线护栏）",
         description=(
             "SOX 通道震荡 v0.1。通道 SMA20 前移一根，regime 滞回，日线护栏反接飞刀，"
             "波动率目标风险（权益×1.5%，名义帽 3x），资金费按 rate×qty×mark 建模。"
-            "参数锁在 sox_channel.evaluated_params()。命令行只覆盖 fee/slippage/equity/窗口。"
+            "参数锁在 sox_channel.evaluated_params()。命令行只覆盖 fee/slippage/equity/窗口/freq。"
+            "length 等按 bar 计数：10m 下通道跨度是 200 分钟（实验意图，不缩放参数）。"
         ),
     )
     sox.add_argument("--symbol", default="SOXLUSDT-PERP")
+    sox.add_argument(
+        "--freq",
+        choices=("5m", "10m", "30m", "60m"),
+        default="60m",
+        help="K 线周期，默认 60m。日线护栏按周期换算 bar_minutes",
+    )
     sox.add_argument("--start", default="2026-10-01", help="UTC 起始，包含该时刻。YYYY-MM-DD 或 ISO 时间。默认 2026-10-01")
     sox.add_argument("--end", help="UTC 结束，不包含该时刻。默认现在")
     sox.add_argument("--equity", type=float, default=1000.0, help="初始权益，默认 1000")
@@ -275,6 +295,33 @@ def main(argv: list[str] | None = None) -> None:
         )
         if bn_result.skipped:
             logging.info("跳过 %s 个缺失文件: %s", len(bn_result.skipped), ", ".join(bn_result.skipped))
+    elif args.command == "perp-backfill":
+        from datetime import datetime
+
+        from dataprice.feed.perp_history import backfill_perp
+        from dataprice.strategy.sox_channel.backtest import parse_time
+        from dataprice.timeutil import UTC
+
+        try:
+            start_at = parse_time(args.start)
+            end_at = parse_time(args.end) if args.end else None
+            perp_result = backfill_perp(
+                args.symbol,
+                interval=args.interval,
+                start=start_at,
+                end=end_at,
+                now=datetime.now(UTC),
+            )
+        except (RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        logging.info(
+            "%s 5m %s 根，10m %s 根，%s → %s",
+            perp_result.symbol,
+            perp_result.bars_5m,
+            perp_result.bars_10m,
+            perp_result.first_open,
+            perp_result.last_open,
+        )
     elif args.command == "backtest":
         from dataclasses import replace
         from datetime import datetime, timedelta
@@ -476,11 +523,12 @@ def main(argv: list[str] | None = None) -> None:
                 symbol=args.symbol,
                 start=start_at,
                 end=end_at,
+                freq=args.freq,
                 params=sox_params,
             )
         except (RuntimeError, ValueError) as exc:
             parser.error(str(exc))
-        for line in format_sox_channel_report(sox_result, sox_params).splitlines():
+        for line in format_sox_channel_report(sox_result, sox_params, freq=args.freq).splitlines():
             logging.info("%s", line)
     else:
         parser.error(args.command)

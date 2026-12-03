@@ -42,8 +42,12 @@ log = logging.getLogger(__name__)
 
 ExitReason = Literal["stop", "target", "end"]
 
-# stored 回测在 start 之前多取 60 天 60m：给通道（40 根）和日线护栏（10 天）暖机，交易仍从 start 起。
+# stored 回测在 start 之前多取 60 天：给通道（40 根）和日线护栏（10 天）暖机，交易仍从 start 起。
 WARMUP_DAYS = 60
+
+# freq -> 每根分钟数。日线护栏 to_daily 按此换算（1440 必须整除）。
+# length 等参数按 bar 计数，不随 freq 缩放：10m 下通道跨度 = 20×10 = 200 分钟。
+SOX_FREQ_MINUTES = {"5m": 5, "10m": 10, "30m": 30, "60m": 60}
 
 
 @dataclass(frozen=True)
@@ -109,21 +113,26 @@ def run_sox_channel(
     *,
     funding: Sequence[FundingEvent] = (),
     trade_start: datetime | None = None,
+    bar_minutes: int = 60,
 ) -> SoxResult:
-    """纯函数回测。``candles`` 是 1h K 线；``funding`` 是已解析 mark 的时点序列。
+    """纯函数回测。``candles`` 是 ``bar_minutes`` 周期 K 线（默认 60m）；
+    ``funding`` 是已解析 mark 的时点序列。
 
     ``trade_start`` 之前的 bar 只算指标，不记成交。最后一根不开新仓（sniper 口径）。
+    日线护栏按 ``bar_minutes`` 合成日线；其余参数按 bar 计数，不随周期缩放。
     """
     params = params or evaluated_params()
     if not candles:
         raise ValueError("没有 1h K 线，不能跑 SOX 通道震荡")
+    if bar_minutes not in SOX_FREQ_MINUTES.values():
+        raise ValueError(f"bar_minutes 只支持 {sorted(SOX_FREQ_MINUTES.values())}，收到 {bar_minutes}")
     assert_sorted(candles)
     if trade_start is not None:
         ensure_aware(trade_start)
     points = channel_series(candles, length=params.length)
     regimes = regime_series(points, length=params.length)
     guards = daily_guard_map(
-        candles, bar_minutes=60, sma=params.guard_sma, drift_days=params.guard_drift_days
+        candles, bar_minutes=bar_minutes, sma=params.guard_sma, drift_days=params.guard_drift_days
     )
     events = tuple(sorted(funding, key=lambda ev: ev.ts))
     for ev in events:
@@ -183,28 +192,37 @@ def run_stored_sox_channel(
     symbol: str = "SOXLUSDT-PERP",
     start: datetime,
     end: datetime,
+    freq: str = "60m",
     params: SoxChannelParams | None = None,
     settings: Settings | None = None,
 ) -> SoxResult:
-    """从 ClickHouse 读 60m、mark_bars 和 funding_rates。K 线多取 60 天，交易仍从 ``start`` 起。"""
+    """从 ClickHouse 读 ``freq``（默认 60m）、mark_bars 和 funding_rates。
+
+    K 线多取 60 天，交易仍从 ``start`` 起。资金费/mark 逻辑与 freq 无关：
+    funding 8h 时点，1h mark 覆盖，缺失回退 trade bar close（10m 下同样成立）。
+    """
     from dataprice.market.repo import market_session
 
+    if freq not in SOX_FREQ_MINUTES:
+        raise ValueError(f"只支持 {', '.join(SOX_FREQ_MINUTES)}，收到 {freq}")
     params = params or evaluated_params()
     ensure_aware(start)
     ensure_aware(end)
     price_start = start - timedelta(days=WARMUP_DAYS)
     with market_session(settings) as repo:
-        frame = repo.query_bars([symbol], "60m", price_start, end)
+        frame = repo.query_bars([symbol], freq, price_start, end)
         mark_frame = repo.query_mark_bars(symbol, price_start, end)
         funding_frame = repo.query_funding_rates(symbol, price_start, end)
     candles = tuple(candles_from_frame(frame))
     if not candles:
         raise RuntimeError(
-            f"ClickHouse 里没有 {symbol} 60m。先执行: "
-            f"uv run dataprice backfill --symbol {symbol} --freq 60m"
+            f"ClickHouse 里没有 {symbol} {freq}。先执行: "
+            f"uv run dataprice perp-backfill --symbol {symbol.removesuffix('-PERP')} --start <上市日>"
         )
     events = _funding_events(candles, mark_frame, funding_frame)
-    return run_sox_channel(candles, params, funding=events, trade_start=start)
+    return run_sox_channel(
+        candles, params, funding=events, trade_start=start, bar_minutes=SOX_FREQ_MINUTES[freq]
+    )
 
 
 def parse_time(value: str) -> datetime:

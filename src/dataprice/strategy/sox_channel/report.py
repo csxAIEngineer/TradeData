@@ -11,7 +11,9 @@ from dataprice.strategy.sox_channel.backtest import SoxResult
 from dataprice.strategy.sox_channel.params import SoxChannelParams, evaluated_params
 
 
-def format_sox_channel_report(result: SoxResult, params: SoxChannelParams | None = None) -> str:
+def format_sox_channel_report(
+    result: SoxResult, params: SoxChannelParams | None = None, *, freq: str = "60m"
+) -> str:
     params = params or evaluated_params()
     trades = result.trades
     count = len(trades)
@@ -53,7 +55,7 @@ def format_sox_channel_report(result: SoxResult, params: SoxChannelParams | None
             f"滑点 {params.slippage_bps:g} bps（止盈 maker 无滑点）。"
         ),
         (
-            f"60m {result.bars} 根，{result.first_open:%Y-%m-%d %H:%M} → {result.last_open:%Y-%m-%d %H:%M}。"
+            f"{freq} {result.bars} 根，{result.first_open:%Y-%m-%d %H:%M} → {result.last_open:%Y-%m-%d %H:%M}。"
             f"平仓 {count}，成本护栏/无效目标跳过 {result.skipped}。出场：{reason_text}。"
         ),
         "",
