@@ -19,6 +19,14 @@
   暖机是文章对「无仓位→无样本→无仓位」悖论的解法：先给小额预算让策略产生样本。
   v0.4 放宽冷启动（W1）：让策略赚到有意义的样本再让凯利审批；凯利层语义不变。
 
+v0.5 两项结构修复（契约 v0.5 章节，修单向陷阱门；旧预设钉 0 退回原语义）：
+- probe_pct（永久探针底仓，默认 0.05）：过暖机后预算 = 参考权益 ×
+  min(max_strategy_pct, max(f_used, probe_pct))。f_raw=0 不再彻底空仓 → 样本持续 →
+  正期望段凯利可重新放大。与文章「答案可以是零」有意偏离：承担恒定小风险换学习能力。
+- exposure_floor（敞口地板，默认 0.10）：unit_r 分母 = max(avg_exposure, exposure_floor)，
+  阻止小敞口把日收益噪声放大（病灶①：暖机敞口 0.1 → 噪声 10× → 波动拖累主导 f_raw=0）。
+  原始 avg_exposure < 1e-6 仍跳过（地板只用于非零样本的分母）。
+
 **不要用已平仓网格交易的胜率算凯利**——最大亏损藏在未平库存里（文章核心警告）。
 凯利不能把负期望变正，它只缩放在已有分布上。
 """
@@ -43,10 +51,15 @@ def unit_r_sample(
     notional_prev: Decimal,
     notional_now: Decimal,
     ref_equity: Decimal,
+    *,
+    exposure_floor: float = 0.0,
 ) -> float | None:
     """一个采样区间的单位风险收益。avg_exposure < 1e-6 或 prev 权益非正 → None（跳过）。
 
     exp = 总名义/参考权益（固定初始权益，不复利）；unit_r = equity_return / avg_exposure。
+    v0.5 exposure_floor>0 时分母 = max(avg_exposure, exposure_floor)（敞口地板，
+    阻止小敞口噪声放大）；跳过判定仍用**原始** avg_exposure（地板不制造样本）。
+    exposure_floor=0 退回原行为。
     """
     if ref_equity <= 0 or mark_prev <= 0:
         return None
@@ -56,7 +69,7 @@ def unit_r_sample(
     if avg_exposure < EXPOSURE_EPS:
         return None
     equity_return = float(mark_now / mark_prev) - 1.0
-    return equity_return / avg_exposure
+    return equity_return / max(avg_exposure, exposure_floor)
 
 
 def empirical_kelly(returns: Sequence[float], *, step: float = KELLY_GRID_STEP) -> float:
@@ -120,14 +133,20 @@ def kelly_budget(
     *,
     min_samples: int,
     warmup_pct: float,
+    probe_pct: float = 0.0,
+    max_strategy_pct: float = 1.0,
 ) -> Decimal:
     """预算 = 参考权益 × f_used；n < min_samples 暖机预算 = 参考权益 × warmup_pct。
 
     暖机期不看 f_used（样本不足估计不可靠），固定小额预算让策略先产生样本。
+    v0.5 probe_pct>0：过暖机后预算 = 参考权益 × min(max_strategy_pct, max(f_used, probe_pct))
+    ——永久探针底仓，f_used=0 时仍恒有小额敞口（样本持续，凯利可自愈）。
+    probe_pct=0 退回原语义（min(max_strategy_pct, f_used)，f_used 已被 kelly_f_used 帽住）。
     """
     if n_samples < min_samples:
         return q_cash(ref_equity * Decimal(str(warmup_pct)))
-    return q_cash(ref_equity * Decimal(str(f_used)))
+    effective = min(max_strategy_pct, max(f_used, probe_pct))
+    return q_cash(ref_equity * Decimal(str(effective)))
 
 
 __all__ = [

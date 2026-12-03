@@ -77,6 +77,13 @@ v0.4（契约 v0.4 章节，四项改动，v0.3 架构与凯利层语义不变�
 - 工程修正（v0.4，适用所有模式）：重锚只在交易窗口内（index ≥ anchor_index）——
   暖机段收盘不得对比未来 P0（原 v0.3 reanchor 在暖机趋势健康时会在交易开始前重锚，
   属前视；v0.3 金样 reanchor=False 不受影响，冻结值原样通过）。
+
+v0.5（契约 v0.5 章节，修凯利单向陷阱门，其余架构一字不动）：
+- probe_pct（永久探针底仓）：kelly_budget 过暖机后返回 ref×min(max_strategy_pct,
+  max(f_used, probe_pct))——f_raw=0 不再彻底空仓，进场门/减仓用此预算 → 恒有小额
+  敞口 → 样本持续 → 正期望段预算重新放大。probe_pct=0 退回原语义（旧预设钉 0）。
+- exposure_floor（敞口地板）：unit_r_sample 分母 = max(avg_exposure, exposure_floor)；
+  原始 avg_exposure<1e-6 仍跳过（地板只用于非零样本的分母）。exposure_floor=0 退回原行为。
 """
 
 from __future__ import annotations
@@ -311,7 +318,11 @@ def run_sox_martin(
     kelly = params.kelly_enabled
     ref_equity = params.equity  # 参考权益 = 初始权益，固定（exp 的分母）
     kelly_returns: list[float] = []
-    budget = kelly_budget(ref_equity, 0, 0.0, min_samples=params.min_samples, warmup_pct=params.warmup_pct) if kelly else Decimal("0")
+    budget = kelly_budget(
+        ref_equity, 0, 0.0,
+        min_samples=params.min_samples, warmup_pct=params.warmup_pct,
+        probe_pct=params.probe_pct, max_strategy_pct=params.max_strategy_pct,
+    ) if kelly else Decimal("0")
     f_used_now = 0.0
     prev_sample_mark: Decimal | None = None
     prev_sample_notional = Decimal("0")
@@ -608,7 +619,8 @@ def run_sox_martin(
                 sample_mark = mark_equity  # 减仓前采样（含全部库存浮亏，诚实口径）
                 sample_notional = total_notional
                 r = unit_r_sample(
-                    prev_sample_mark, sample_mark, prev_sample_notional, sample_notional, ref_equity
+                    prev_sample_mark, sample_mark, prev_sample_notional, sample_notional, ref_equity,
+                    exposure_floor=params.exposure_floor,
                 )
                 if r is not None:
                     kelly_returns.append(r)
@@ -624,6 +636,7 @@ def run_sox_martin(
                 budget = kelly_budget(
                     ref_equity, n, f_used_now,
                     min_samples=params.min_samples, warmup_pct=params.warmup_pct,
+                    probe_pct=params.probe_pct, max_strategy_pct=params.max_strategy_pct,
                 )
                 if f_raw == 0.0:
                     kelly_zero_count += 1

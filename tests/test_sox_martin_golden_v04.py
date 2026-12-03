@@ -1,5 +1,7 @@
 """sox_martin v0.4（guard 门 + ATR TP + 放宽冷启动 + reanchor）锁定参数下的逐笔金样。
-不连接数据库。v0.4 默认 evaluated_params() 构造。
+不连接数据库。v0.5 升级后 evaluated_params() 已是 v0.5 默认（probe_pct=0.05/
+exposure_floor=0.10）；本金样改用 v04_params() 预设构造（钉 probe_pct=0/exposure_floor=0），
+冻结值一字不动原样通过。
 
 合成 10m 序列（固定种子 20261206，9072 根）覆盖契约 v0.4 验收场景：
 **guard 放行震荡段 → 预算离开暖机增长 → ATR TP 密集做T → 崩溃段 guard 锁 + 凯利收缩减仓**。
@@ -36,7 +38,7 @@ from decimal import Decimal
 
 from dataprice.strategy.candles import Candle
 from dataprice.strategy.sox_martin.backtest import run_sox_martin
-from dataprice.strategy.sox_martin.params import evaluated_params
+from dataprice.strategy.sox_martin.params import v04_params
 from dataprice.timeutil import UTC
 
 GOLDEN_V04_BARS = 9072
@@ -157,7 +159,9 @@ def _freeze(trades) -> list[tuple]:
 
 def _run():
     bars = _golden_bars()
-    return run_sox_martin(bars, evaluated_params())
+    # v0.5 升级后 evaluated_params() 已是 v0.5 默认；本金样用 v04_params() 预设构造，
+    # probe_pct=0/exposure_floor=0 完整复现 v0.4 语义，冻结值一字不动。
+    return run_sox_martin(bars, v04_params())
 
 
 def test_golden_v04_trades_under_locked_params():

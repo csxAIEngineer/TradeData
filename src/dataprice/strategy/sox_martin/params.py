@@ -1,6 +1,20 @@
-"""SOX 做多马丁网格的锁死参数（当前 v0.4 利润优化层）。
+"""SOX 做多马丁网格的锁死参数（当前 v0.5 凯利瘫痪修复层）。
 
 设计契约见 doc/sox_martin_v0.md。只做多、每单独立 TP、全仓强平建模。
+
+v0.5（修凯利单向陷阱门，保留 v0.4 其余架构）：病灶——暖机后 f_raw=0 → 预算 0 →
+空仓 → avg_exposure<1e-6 无新样本 → f_raw 永远基于旧噪声样本 → 永久 0（BTC 实证
+2.3 年仅 2 单、归零 853 次）。两项结构修复：
+1. probe_pct=0.05（永久探针底仓）：过暖机后预算 = 参考权益 ×
+   min(max_strategy_pct, max(f_used, probe_pct))——永不彻底空仓 → 样本持续 →
+   正期望段凯利可重新放大。把文章暖机扩展为永久探针；与文章「答案可以是零」
+   有意偏离（承担恒定小风险换学习能力）。probe_pct=0 退回文章纯语义。
+2. exposure_floor=0.10（敞口地板）：unit_r 分母 = max(avg_exposure, exposure_floor)，
+   阻止小敞口把日收益噪声放大（暖机敞口 0.1 → 噪声 10× → 波动拖累主导 f_raw=0）。
+   原始 avg_exposure<1e-6 仍跳过（地板只用于非零样本的分母）。exposure_floor=0
+   退回原 eps 行为。
+``v04_params()``/``v03_params()``/``v02_params()``/``v01_params()`` 预设全部钉
+probe_pct=0/exposure_floor=0，完整复现旧版。
 
 v0.4（针对 v0.3+ema 量化缺点 W1-W5 的四项改动，保留 v0.3 架构与凯利层）：
 1. gate_mode="guard"：复用 sox_channel.daily_guard_map(bar_minutes=10, sma=10,
@@ -56,8 +70,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-SOX_MARTIN_VERSION = "v0.4"
-SOX_MARTIN_VERSIONS = ("v0.1", "v0.2", "v0.3", "v0.4")
+SOX_MARTIN_VERSION = "v0.5"
+SOX_MARTIN_VERSIONS = ("v0.1", "v0.2", "v0.3", "v0.4", "v0.5")
 RANGE_MODES = ("channel", "full")
 GATE_MODES = ("none", "ema", "guard")
 TP_MODES = ("pct", "atr")
@@ -71,8 +85,9 @@ ATR_PERIOD = 14
 
 @dataclass(frozen=True)
 class SoxMartinParams:
-    """全部数字。``evaluated_params`` 返回 v0.4 默认值（guard 门 + ATR TP + 放宽冷启动
-    + reanchor）；``v03_params``/``v02_params``/``v01_params`` 预设完整复现旧版。"""
+    """全部数字。``evaluated_params`` 返回 v0.5 默认值（v0.4 架构 + probe_pct=0.05
+    + exposure_floor=0.10）；``v04_params``/``v03_params``/``v02_params``/``v01_params``
+    预设钉 probe_pct=0/exposure_floor=0，完整复现旧版。"""
 
     length: int = 20
     rung_count: int = 5
@@ -106,6 +121,9 @@ class SoxMartinParams:
     # --- v0.4 ATR TP（tp_mode="pct" 保留 v0.3 行为；channel 模式忽略 tp_mode） ---
     tp_mode: str = "atr"  # "pct"=entry×(1+tp_pct)；"atr"=entry+max(tp_pct×entry, ATR14×atr_tp_mult)
     atr_tp_mult: float = 1.0  # ATR（价格单位）倍数
+    # --- v0.5 凯利瘫痪修复（旧预设钉 0 退回原语义） ---
+    probe_pct: float = 0.05  # 永久探针底仓：过暖机后预算=ref×min(max_strategy_pct, max(f_used, probe_pct))
+    exposure_floor: float = 0.10  # unit_r 分母地板：max(avg_exposure, floor)；原始 avg<1e-6 仍跳过
 
     def __post_init__(self) -> None:
         if self.length < 1:
@@ -163,20 +181,23 @@ class SoxMartinParams:
             raise ValueError(f"tp_mode 只能是 {TP_MODES}")
         if self.atr_tp_mult <= 0:
             raise ValueError("atr_tp_mult 必须为正")
+        if not 0 <= self.probe_pct <= 1:
+            raise ValueError("probe_pct 必须在 [0, 1] 内（0=退回文章纯语义）")
+        if self.exposure_floor < 0:
+            raise ValueError("exposure_floor 不能为负（0=退回原 eps 行为）")
 
 
 def evaluated_params(**overrides: Any) -> SoxMartinParams:
-    """锁死的 v0.4 默认：v0.3 架构（全范围预留梯 + 凯利预算层 + derisk）保留，四项改动：
+    """锁死的 v0.5 默认：v0.4 架构（guard 门 + ATR TP + 放宽冷启动 0.30/10/0.50 +
+    reanchor）保留，两项凯利瘫痪修复：
 
-    1. gate_mode="guard"：日线护栏（close<SMA10 且 5 日漂移<0 锁全部新档；只用已收完
-       日线，不足 10 根中性放行）替代 EMA10m 门。
-    2. 冷启动放宽：warmup_pct=0.30、min_samples=10、kelly_fraction=0.50；
-       f_used=min(0.5, f_raw×0.5×min(1,n/20))，n<10 暖机预算=初始权益×0.30。
-    3. tp_mode="atr"：TP_distance=max(tp_pct×entry, ATR14_at_entry×atr_tp_mult)，
-       ATR14 Wilder 递推（10m TR），进场用前一根收盘后的 ATR，冻结于成交。
-    4. reanchor=True：空仓+护栏未锁+收盘>锚 → 锚上移重建梯（凯利样本/预算延续）。
-    凯利层语义不变（预算审批者）：每档名义=min(预算×权重/5, 固定预留)，进场门
-    已有+新档 ≤ min(预算, 预留帽)；采样点名义>预算×1.10 → deepest-first derisk。
+    1. probe_pct=0.05（永久探针底仓）：过暖机后预算 = 参考权益 ×
+       min(max_strategy_pct, max(f_used, probe_pct))——f_used=0 时预算仍 50（ref 1000），
+       恒有小额敞口 → 凯利样本持续 → 正期望段预算可重新放大。暖机期语义不变。
+    2. exposure_floor=0.10（敞口地板）：unit_r 分母 = max(avg_exposure, 0.10)，
+       小敞口不再把日收益噪声放大 10×；原始 avg_exposure<1e-6 仍跳过。
+    其余同 v0.4：每档名义=min(预算×权重/5, 固定预留)，进场门已有+新档 ≤ min(预算, 预留帽)；
+    采样点名义>预算×1.10 → deepest-first derisk。probe_pct=0/exposure_floor=0 退回原语义。
     """
     return SoxMartinParams(**overrides)
 
@@ -186,14 +207,28 @@ _V03_LOCKED = dict(
     gate_mode="none", tp_mode="pct", reanchor=False,
     warmup_pct=0.10, min_samples=30, kelly_fraction=0.25,
 )
+# v0.5 修复关闭钉（v0.1-v0.4 预设全部钉 0，完整复现旧版语义）。
+_V05_OFF = dict(probe_pct=0.0, exposure_floor=0.0)
+
+
+def v04_params(**overrides: Any) -> SoxMartinParams:
+    """v0.4 预设：guard 门 + ATR TP + 放宽冷启动 0.30/10/0.50 + reanchor，
+    probe_pct=0/exposure_floor=0（凯利单向陷阱门原样，瘫痪对照基线）。
+
+    v0.4 金样与 v0.4 单测用它构造，冻结值一字不动。
+    """
+    base = dict(version="v0.4", **_V05_OFF)
+    base.update(overrides)
+    return SoxMartinParams(**base)
 
 
 def v03_params(**overrides: Any) -> SoxMartinParams:
-    """v0.3 预设：凯利预算层 + derisk，冷启动 0.10/30/0.25、无门、pct TP、不重锚。
+    """v0.3 预设：凯利预算层 + derisk，冷启动 0.10/30/0.25、无门、pct TP、不重锚，
+    probe_pct=0/exposure_floor=0。
 
     v0.3 金样与 v0.3 单测用它构造，冻结值一字不动。
     """
-    base = dict(version="v0.3", **_V03_LOCKED)
+    base = dict(version="v0.3", **_V03_LOCKED, **_V05_OFF)
     base.update(overrides)
     return SoxMartinParams(**base)
 
@@ -202,9 +237,10 @@ def v02_params(**overrides: Any) -> SoxMartinParams:
     """v0.2 预设：全范围预留网格，**凯利关闭**，完整复现旧金样。
 
     固定预留预算（初始权益×lev/5 锚定时固定）+ 预留保证帽，无凯利门/无 derisk/
-    无门/无重锚/pct TP/等权。v0.2 金样与旧单测用它构造，冻结值一字不动。
+    无门/无重锚/pct TP/等权，probe_pct=0/exposure_floor=0。
+    v0.2 金样与旧单测用它构造，冻结值一字不动。
     """
-    base = dict(version="v0.2", kelly_enabled=False, **_V03_LOCKED)
+    base = dict(version="v0.2", kelly_enabled=False, **_V03_LOCKED, **_V05_OFF)
     base.update(overrides)
     return SoxMartinParams(**base)
 
@@ -213,9 +249,9 @@ def v01_params(**overrides: Any) -> SoxMartinParams:
     """v0.1 预设：channel 档位（mid−k×width 随中枢滚动）+ width TP，凯利关闭。
 
     每档名义 = 当前权益×lev/5×归一化马丁权重（复利）；TP = entry + tp_widths×width_at_entry。
-    v0.1 金样与旧单测用它构造，冻结值一字不动。
+    probe_pct=0/exposure_floor=0。v0.1 金样与旧单测用它构造，冻结值一字不动。
     """
-    base = dict(range_mode="channel", version="v0.1", kelly_enabled=False, **_V03_LOCKED)
+    base = dict(range_mode="channel", version="v0.1", kelly_enabled=False, **_V03_LOCKED, **_V05_OFF)
     base.update(overrides)
     return SoxMartinParams(**base)
 
@@ -235,4 +271,5 @@ __all__ = [
     "v01_params",
     "v02_params",
     "v03_params",
+    "v04_params",
 ]

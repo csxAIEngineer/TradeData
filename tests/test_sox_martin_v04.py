@@ -1,5 +1,8 @@
 """SOX 做多马丁网格 v0.4（guard 门 / ATR TP / 放宽冷启动 / reanchor 扩展）单测。不连库。
 
+v0.5 升级后 evaluated_params() 已是 v0.5 默认（probe_pct=0.05/exposure_floor=0.10）；
+本文件全部用 v04_params() 预设构造（钉 probe_pct=0/exposure_floor=0），v0.4 语义原样。
+
 覆盖（契约 v0.4 章节四项改动）：
 - guard 门：日线 close<SMA10 且 5 日漂移<0 锁全部新档 / 不足 10 根中性放行 /
   上行震荡放行 / 恢复后放行；只用已收完日线（复用 sox_channel.daily_guard_map）
@@ -27,7 +30,7 @@ from dataprice.strategy.sox_martin.grid import atr_update, true_range
 from dataprice.strategy.sox_martin.kelly import kelly_budget, kelly_confidence, kelly_f_used
 from dataprice.strategy.sox_martin.params import (
     SoxMartinParams,
-    evaluated_params,
+    v04_params,
     v03_params,
 )
 from dataprice.timeutil import UTC
@@ -107,7 +110,7 @@ def test_guard_gate_blocks_all_new_rungs_in_crash():
     i = len(bars)
     bars.append(_bar(i, 89.0, 89.1, 17.0, 18.0))
     bars.append(_bar(i + 1, 18.0, 18.1, 17.9, 18.0))  # 最后一根不开新档，垫一根
-    result = run_sox_martin(bars, evaluated_params(), trade_start=bars[11 * 144].open_ts)
+    result = run_sox_martin(bars, v04_params(), trade_start=bars[11 * 144].open_ts)
     assert result.trades == ()
     assert result.open_inventory is None
     assert result.gate_rejects >= 5  # 顶档 + 4 深档全被护栏拒
@@ -117,7 +120,7 @@ def test_guard_gate_blocks_all_new_rungs_in_crash():
 
 def test_guard_gate_neutral_passes_early_days():
     bars = _daily_flat([100.0] * 3)  # 3 天 < 10 根已收完日线 → 中性
-    result = run_sox_martin(bars, evaluated_params())
+    result = run_sox_martin(bars, v04_params())
     assert result.gate_rejects == 0
     inv = result.open_inventory
     assert inv is not None and inv.rungs == ("down_5",)  # 顶档开局成交
@@ -163,7 +166,7 @@ def _atr_bars(warm_h: float, warm_l: float, rally_h: float) -> list[Candle]:
 def test_atr_tp_max_semantics_atr_branch_and_freeze():
     # 暖机 TR=10 → ATR=10 > pct 距离 5 → TP = 100+10×1.0 = 110。
     bars = _atr_bars(105.0, 95.0, 111.0)
-    result = run_sox_martin(bars, evaluated_params(), trade_start=bars[20].open_ts)
+    result = run_sox_martin(bars, v04_params(), trade_start=bars[20].open_ts)
     tp = [t for t in result.trades if t.reason == "target"]
     assert len(tp) == 1
     assert tp[0].entry == Decimal("100.000000")
@@ -176,7 +179,7 @@ def test_atr_tp_max_semantics_atr_branch_and_freeze():
 def test_atr_tp_max_semantics_pct_branch():
     # 暖机 TR=1 → ATR=1 < pct 距离 5 → TP = 105（pct 分支，v0.3 行为）。
     bars = _atr_bars(100.5, 99.5, 106.0)
-    result = run_sox_martin(bars, evaluated_params(), trade_start=bars[20].open_ts)
+    result = run_sox_martin(bars, v04_params(), trade_start=bars[20].open_ts)
     tp = [t for t in result.trades if t.reason == "target"]
     assert len(tp) == 1
     assert tp[0].target == Decimal("105.000000")
@@ -185,7 +188,7 @@ def test_atr_tp_max_semantics_pct_branch():
 def test_atr_tp_mult_scales_atr_distance():
     bars = _atr_bars(105.0, 95.0, 121.0)
     result = run_sox_martin(
-        bars, evaluated_params(atr_tp_mult=2.0), trade_start=bars[20].open_ts
+        bars, v04_params(atr_tp_mult=2.0), trade_start=bars[20].open_ts
     )
     tp = [t for t in result.trades if t.reason == "target"]
     assert len(tp) == 1
@@ -197,7 +200,7 @@ def test_atr_tp_not_ready_falls_back_to_pct():
     bars = [_bar(0, 100.0, 100.4, 99.6, 100.0)]
     bars.append(_bar(1, 100.0, 106.0, 99.8, 105.5))
     bars += [_bar(i, 105.5, 105.6, 105.4, 105.5) for i in range(2, 5)]
-    result = run_sox_martin(bars, evaluated_params())
+    result = run_sox_martin(bars, v04_params())
     tp = [t for t in result.trades if t.reason == "target"]
     assert len(tp) == 1
     assert tp[0].target == Decimal("105.000000")
@@ -213,7 +216,7 @@ def test_atr_tp_no_lookahead_uses_prior_bar_atr():
     # 不得含 bar 22 自身 TR。dist=5.214285… > pct 5.0005 → target=105.224286。
     bars.append(_bar(22, 100.01, 100.5, 99.6, 100.0))
     bars += [_bar(i, 100.0, 100.1, 99.9, 100.0) for i in range(23, 26)]
-    result = run_sox_martin(bars, evaluated_params(), trade_start=bars[20].open_ts)
+    result = run_sox_martin(bars, v04_params(), trade_start=bars[20].open_ts)
     assert len(result.trades) >= 1
     assert result.trades[0].target == Decimal("105.000000")  # 旧仓冻结
     assert result.reanchors == 1  # bar 21 收盘 100.01 > 锚 100，空仓+中性 → 重锚
@@ -227,7 +230,7 @@ def test_atr_tp_no_lookahead_uses_prior_bar_atr():
     # 让新仓 TP：bar 26 上穿 expected。
     bars.append(_bar(26, 100.0, float(expected) + 1.0, 99.9, 100.0))
     bars.append(_bar(27, 100.0, 100.1, 99.9, 100.0))
-    result2 = run_sox_martin(bars, evaluated_params(), trade_start=bars[20].open_ts)
+    result2 = run_sox_martin(bars, v04_params(), trade_start=bars[20].open_ts)
     tp = [t for t in result2.trades if t.reason == "target" and t.entry_index == 22]
     assert len(tp) == 1
     assert tp[0].target == expected.quantize(Decimal("0.000001"))
@@ -235,7 +238,7 @@ def test_atr_tp_no_lookahead_uses_prior_bar_atr():
 
 def test_tp_mode_pct_preserves_v03_behavior():
     bars = _atr_bars(105.0, 95.0, 111.0)
-    v04_pct = evaluated_params(
+    v04_pct = v04_params(
         tp_mode="pct", gate_mode="none", reanchor=False,
         warmup_pct=0.10, min_samples=30, kelly_fraction=0.25,
     )
@@ -269,7 +272,7 @@ def test_warmup_budget_relaxed_to_300_and_splits():
     bars = [_bar(0, 100.0, 100.4, 99.6, 100.0)]
     bars.append(_bar(1, 100.0, 100.2, 19.5, 20.0))
     bars += [_bar(i, 20.0, 20.5, 19.5, 20.0) for i in range(2, 5)]
-    result = run_sox_martin(bars, evaluated_params())
+    result = run_sox_martin(bars, v04_params())
     assert result.final_budget == Decimal("300")
     inv = result.open_inventory
     assert inv is not None and inv.count == 5
@@ -277,7 +280,7 @@ def test_warmup_budget_relaxed_to_300_and_splits():
 
 
 def test_v04_defaults_and_v03_preset():
-    p = evaluated_params()
+    p = v04_params()
     assert p.version == "v0.4"
     assert p.gate_mode == "guard" and p.tp_mode == "atr" and p.atr_tp_mult == 1.0
     assert p.warmup_pct == 0.30 and p.min_samples == 10 and p.kelly_fraction == 0.50
@@ -288,7 +291,7 @@ def test_v04_defaults_and_v03_preset():
     assert q.warmup_pct == 0.10 and q.min_samples == 30 and q.kelly_fraction == 0.25
     # 预设可覆盖（不冲突）。
     assert v03_params(gate_mode="ema").gate_mode == "ema"
-    assert evaluated_params(reanchor=False).reanchor is False
+    assert v04_params(reanchor=False).reanchor is False
 
 
 # --- reanchor guard 条件 ---
@@ -312,7 +315,7 @@ def _reanchor_guard_bars() -> list[Candle]:
 def test_reanchor_guard_neutral_does_not_require_ema_health():
     bars = _reanchor_guard_bars()
     # v0.4：guard 中性（<10 天）→ 空仓+收盘>锚即重锚，尽管 EMA 不健康。
-    result = run_sox_martin(bars, evaluated_params(), trade_start=bars[60].open_ts)
+    result = run_sox_martin(bars, v04_params(), trade_start=bars[60].open_ts)
     assert result.reanchors == 1
     assert result.anchor_price == Decimal("75.500000")
     assert result.gate_rejects == 0
@@ -329,7 +332,7 @@ def test_reanchor_guard_blocked_does_not_reanchor():
     i = len(bars)
     bars.append(_bar(i, 89.0, 90.5, 88.9, 90.0))  # 收盘 90 > 锚 89，空仓（guard 拒档）
     bars.append(_bar(i + 1, 90.0, 90.2, 89.8, 90.0))
-    result = run_sox_martin(bars, evaluated_params(), trade_start=bars[11 * 144].open_ts)
+    result = run_sox_martin(bars, v04_params(), trade_start=bars[11 * 144].open_ts)
     assert result.trades == ()
     assert result.gate_rejects >= 1
     assert result.reanchors == 0
@@ -338,7 +341,7 @@ def test_reanchor_guard_blocked_does_not_reanchor():
 
 def test_reanchor_guard_continues_kelly_samples_and_budget():
     bars = _reanchor_guard_bars()
-    params = evaluated_params(sample_interval_bars=3)
+    params = v04_params(sample_interval_bars=3)
     result = run_sox_martin(bars, params, trade_start=bars[60].open_ts)
     assert result.reanchors == 1
     # 采样节奏相对原锚 60：63/66/69（重锚发生在 61，不打断）；暖机预算 300 延续。
@@ -372,7 +375,7 @@ def _guard_prefix_bars() -> list[Candle]:
 
 def test_no_lookahead_guard_atr_reanchor_prefix():
     bars = _guard_prefix_bars()
-    params = evaluated_params()
+    params = v04_params()
     cut = 11 * 144  # day 11 起点（护栏刚开始锁）
     full = run_sox_martin(bars, params)
     prefix = run_sox_martin(bars[:cut], params)

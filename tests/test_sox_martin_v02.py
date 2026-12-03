@@ -276,8 +276,8 @@ def test_anchored_rungs_and_budgets_helpers():
 
 
 def test_v02_params_validation_and_presets():
-    # v0.4 升级后 evaluated_params() 是 v0.4 默认；v0.2 语义由 v02_params() 复现。
-    assert evaluated_params().version == "v0.4"
+    # v0.5 升级后 evaluated_params() 是 v0.5 默认；v0.2 语义由 v02_params() 复现。
+    assert evaluated_params().version == "v0.5"
     assert evaluated_params().kelly_enabled is True
     assert v02_params().version == "v0.2"
     assert v02_params().kelly_enabled is False

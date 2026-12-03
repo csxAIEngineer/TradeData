@@ -246,6 +246,20 @@ def _kelly_block(result: SoxMartinResult, params: SoxMartinParams) -> list[str]:
         health = "护栏未锁" if params.gate_mode == "guard" else "趋势健康"
         opt.append(f"reanchor=True（空仓+{health}锚上移，重锚 {result.reanchors} 次）")
     opt_text = "；可选层：" + "，".join(opt) if opt else "；可选层：默认（等权/无门/不重锚）"
+    # v0.5 修复披露（probe/floor 非零才显示；旧预设报告一字不动）。
+    v05_parts = []
+    if params.probe_pct > 0:
+        v05_parts.append(
+            f"probe_pct={params.probe_pct:g}（永久探针底仓：过暖机后预算=参考权益×"
+            f"min({params.max_strategy_pct:g}, max(f_used, {params.probe_pct:g}))，f_used=0 仍恒>0，"
+            f"样本持续、正期望段可重新放大；与文章「答案可以是零」有意偏离）"
+        )
+    if params.exposure_floor > 0:
+        v05_parts.append(
+            f"exposure_floor={params.exposure_floor:g}（unit_r 分母=max(avg_exposure, 地板)，"
+            f"阻止小敞口噪声放大；原始 avg_exposure<1e-6 仍跳过）"
+        )
+    v05_text = "；v0.5 修复：" + "，".join(v05_parts) if v05_parts else ""
     lines = [
         "",
         (
@@ -253,7 +267,7 @@ def _kelly_block(result: SoxMartinResult, params: SoxMartinParams) -> list[str]:
             f"（f∈[0,1] 步长 0.01）；f_used=min({params.max_strategy_pct:g}, f_raw×{params.kelly_fraction:g}×min(1,n/{2 * params.min_samples}))；"
             f"n<{params.min_samples} 暖机预算=初始权益×{params.warmup_pct:g}；"
             f"每档名义=min(预算×权重/{params.rung_count}, 固定预留)；进场门≤min(预算,预留帽)；"
-            f"名义>预算×{1 + params.rebalance_buffer:g} → deepest-first taker+滑点减仓{opt_text}。"
+            f"名义>预算×{1 + params.rebalance_buffer:g} → deepest-first taker+滑点减仓{opt_text}{v05_text}。"
         ),
         (
             f"凯利采样点 {len(pts)}；f_used 末值 {f_used_text}；末预算 {budget_text}；"
@@ -375,6 +389,36 @@ def format_martin_v04_scan(rows: Sequence[dict]) -> str:
     return "\n".join(lines)
 
 
+def format_martin_v05_scan(rows: Sequence[dict]) -> str:
+    """v0.5 变体对照表（契约 v0.5 扫描列：瘫痪治愈观察）。
+
+    rows 每项：window/variant/realized_ret/mark_ret/mark_dd/entries（总进场，含末库存）/
+    kelly_zero/budget_min/budget_max（Decimal，采样点预算范围）/derisk_loss（Decimal，可 None）。
+    买入持有对照行 entries=None → "—"。
+    """
+    lines = [
+        "| 窗口 | 变体 | 已实现收益 | 标记收益 | 标记回撤 | 总进场 | 凯利归零 | 预算min-max | derisk亏 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in rows:
+        if r.get("entries") is None:  # 买入持有对照
+            lines.append(
+                f"| {r['window']} | {r['variant']} | {r['realized_ret']:+.2%} | {r['mark_ret']:+.2%} | "
+                f"— | — | — | — | — |"
+            )
+            continue
+        dl = r.get("derisk_loss")
+        dl_text = _signed(q_cash(Decimal(str(dl)))) if dl is not None else "—"
+        bmin = Decimal(str(r["budget_min"]))
+        bmax = Decimal(str(r["budget_max"]))
+        lines.append(
+            f"| {r['window']} | {r['variant']} | {r['realized_ret']:+.2%} | {r['mark_ret']:+.2%} | "
+            f"{r['mark_dd']:.2%} | {r['entries']} | {r['kelly_zero']} | "
+            f"{bmin:.2f}-{bmax:.2f} | {dl_text} |"
+        )
+    return "\n".join(lines)
+
+
 def _max_drawdown(curve: Sequence[Decimal]) -> float:
     """权益曲线峰谷最大回撤，占峰值的比例。已实现/标记两条曲线各自计算。"""
     if not curve:
@@ -402,6 +446,7 @@ __all__ = [
     "format_martin_kelly_scan",
     "format_martin_scan",
     "format_martin_v04_scan",
+    "format_martin_v05_scan",
     "format_sox_martin_report",
     "mark_calmar",
 ]
