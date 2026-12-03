@@ -202,6 +202,24 @@ def main(argv: list[str] | None = None) -> None:
     sox.add_argument("--fee-maker", type=float, default=None, help="止盈 maker 费率，默认 0.0002")
     sox.add_argument("--fee-taker", type=float, default=None, help="进场/止损 taker 费率，默认 0.0005")
     sox.add_argument("--slippage-bps", type=float, default=None, help="不利滑点基点，默认 2")
+    grid = sub.add_parser(
+        "sox-grid-backtest",
+        help="用 10m 跑 SOX 中枢网格 v0.1（震荡确认市价网格 + 动态中枢止盈 + 趋势保护）",
+        description=(
+            "SOX 中枢网格 v0.1。中枢 SMA20 前移一根，斜率门 |drift| ≤ slope_max×width 确认震荡，"
+            "买 down_1..3 / 卖 up_1..3 市价网格，TP=当根动态 mid（maker），SL=entry∓2×width 冻结。"
+            "多仓并发账本，每档风险现金权益×0.5%，总名义帽 3x，止损后 6h pause，资金费按 rate×qty×mark。"
+            "参数锁在 sox_grid.evaluated_params()。命令行只覆盖 slope_max/fee/slippage/equity/窗口。"
+        ),
+    )
+    grid.add_argument("--symbol", default="SOXLUSDT-PERP")
+    grid.add_argument("--start", default="2026-10-01", help="UTC 起始，包含该时刻。YYYY-MM-DD 或 ISO 时间。默认 2026-10-01")
+    grid.add_argument("--end", help="UTC 结束，不包含该时刻。默认现在")
+    grid.add_argument("--equity", type=float, default=1000.0, help="初始权益，默认 1000")
+    grid.add_argument("--slope-max", type=float, default=None, help="斜率门阈值（扫描对象），默认 1.0")
+    grid.add_argument("--fee-maker", type=float, default=None, help="入场/止盈 maker 费率，默认 0.0002")
+    grid.add_argument("--fee-taker", type=float, default=None, help="止损/end taker 费率，默认 0.0005")
+    grid.add_argument("--slippage-bps", type=float, default=None, help="不利滑点基点，默认 2")
     args = parser.parse_args(argv)
     if args.command == "bootstrap":
         from dataprice.bootstrap import bootstrap
@@ -529,6 +547,44 @@ def main(argv: list[str] | None = None) -> None:
         except (RuntimeError, ValueError) as exc:
             parser.error(str(exc))
         for line in format_sox_channel_report(sox_result, sox_params, freq=args.freq).splitlines():
+            logging.info("%s", line)
+    elif args.command == "sox-grid-backtest":
+        from dataclasses import replace
+        from datetime import datetime
+        from decimal import Decimal
+
+        from dataprice.strategy.sox_grid.backtest import parse_time, run_stored_sox_grid
+        from dataprice.strategy.sox_grid.params import evaluated_params as grid_evaluated_params
+        from dataprice.strategy.sox_grid.report import format_sox_grid_report
+        from dataprice.timeutil import UTC
+
+        try:
+            start_at = parse_time(args.start)
+            end_at = parse_time(args.end) if args.end else datetime.now(UTC)
+            if start_at >= end_at:
+                raise ValueError("start 必须早于 end")
+        except ValueError as exc:
+            parser.error(str(exc))
+        grid_overrides: dict = {"equity": Decimal(str(args.equity))}
+        if args.slope_max is not None:
+            grid_overrides["slope_max"] = args.slope_max
+        if args.fee_maker is not None:
+            grid_overrides["fee_maker"] = args.fee_maker
+        if args.fee_taker is not None:
+            grid_overrides["fee_taker"] = args.fee_taker
+        if args.slippage_bps is not None:
+            grid_overrides["slippage_bps"] = args.slippage_bps
+        grid_params = replace(grid_evaluated_params(), **grid_overrides)
+        try:
+            grid_result = run_stored_sox_grid(
+                symbol=args.symbol,
+                start=start_at,
+                end=end_at,
+                params=grid_params,
+            )
+        except (RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        for line in format_sox_grid_report(grid_result, grid_params).splitlines():
             logging.info("%s", line)
     else:
         parser.error(args.command)
