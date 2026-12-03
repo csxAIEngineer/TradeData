@@ -99,6 +99,19 @@ v0.6（契约 v0.6 章节，局部跟价网格 + 凯利层：channel 几何 + v0
 - TP = entry + tp_widths×width_at_entry（冻结，忽略 tp_mode）；guard 门/强平检查/
   资金费/双曲线/末库存/无前视沿用。channel 不需要 reanchor（mid 自然跟价），
   reanchor 参数在 channel 下忽略（reanchors 恒 0）。
+
+v0.7（契约 v0.7 章节，平滑凯利，治"一个下跌卡没预算"；v0.6 几何/资金层一字不动）：
+- kelly_window=60（滚动样本窗）：经验凯利只用最近 window 个 unit_r 样本
+  （0=全历史旧语义）；n/confidence/暖机判定用**参与估计的样本数**（≤window）。
+  更快忘记旧崩溃，反弹恢复快。样本全量保留在 kelly_returns（审计），估计只取尾窗。
+- sample_interval_bars=1008（周采样）：聚合极端样本更平滑；采样节奏/基线语义不变。
+- kelly_ema_lambda=0.5（f_raw 指数平滑）：backtest 维护 f_ema 状态，
+  f_ema=(1-λ)×f_raw+λ×f_ema_prev（首点 f_ema=f_raw）；
+  f_used=min(max_pct, f_ema×kelly_fraction×confidence)。λ=0 不平滑（f_used 直接用
+  f_raw，旧路径逐笔一致）。KellyPoint.f_ema 记录平滑状态（λ=0 时 None）。
+  kelly_zero_count 仍按**原始 f_raw=0** 计数（归零判定语义不变）；探针底仓仍兜底，
+  平滑只缓降落速度，不取消保护。采样点即使区间无样本（r=None）也照常重算
+  f_raw/f_ema/预算（与旧路径一致，EMA 状态跨采样点延续）。
 """
 
 from __future__ import annotations
@@ -210,13 +223,16 @@ class KellyPoint:
 
     bar_index: int
     ts: datetime  # 采样根收盘时刻
-    n_samples: int
-    f_raw: float
+    n_samples: int  # 参与估计的样本数（v0.7 滚动窗下 ≤ kelly_window）
+    f_raw: float  # 原始经验凯利（尾窗样本）；归零计数按它
     f_used: float
     budget: Decimal
     mark_equity: Decimal
     notional: Decimal
     derisk_closed: int
+    # v0.7 f_raw 指数平滑状态（f_ema=(1-λ)×f_raw+λ×f_ema_prev，首点=f_raw）；
+    # λ=0（旧预设）不维护平滑，恒 None。f_used 由 f_ema 折扣（λ>0 时）。
+    f_ema: float | None = None
 
 
 @dataclass(frozen=True)
@@ -340,6 +356,7 @@ def run_sox_martin(
         probe_pct=params.probe_pct, max_strategy_pct=params.max_strategy_pct,
     ) if kelly else Decimal("0")
     f_used_now = 0.0
+    f_ema: float | None = None  # v0.7 f_raw 指数平滑状态（λ=0 不维护，恒 None）
     prev_sample_mark: Decimal | None = None
     prev_sample_notional = Decimal("0")
     kelly_points: list[KellyPoint] = []
@@ -666,10 +683,28 @@ def run_sox_martin(
                 )
                 if r is not None:
                     kelly_returns.append(r)
-                n = len(kelly_returns)
-                f_raw = empirical_kelly(kelly_returns)
+                # v0.7 滚动样本窗：经验凯利只用最近 kelly_window 个样本
+                # （0=全历史旧语义）；n/confidence/暖机判定用参与估计的样本数。
+                samples = (
+                    kelly_returns[-params.kelly_window:]
+                    if params.kelly_window > 0
+                    else kelly_returns
+                )
+                n = len(samples)
+                f_raw = empirical_kelly(samples)
+                # v0.7 f_raw 指数平滑：首点 f_ema=f_raw；λ=0 不平滑（旧路径）。
+                if params.kelly_ema_lambda > 0:
+                    f_ema = (
+                        f_raw
+                        if f_ema is None
+                        else (1.0 - params.kelly_ema_lambda) * f_raw
+                        + params.kelly_ema_lambda * f_ema
+                    )
+                    f_smooth = f_ema
+                else:
+                    f_smooth = f_raw
                 f_used_now = kelly_f_used(
-                    f_raw,
+                    f_smooth,
                     n,
                     kelly_fraction=params.kelly_fraction,
                     max_strategy_pct=params.max_strategy_pct,
@@ -707,6 +742,7 @@ def run_sox_martin(
                         mark_equity=sample_mark,
                         notional=sample_notional,
                         derisk_closed=derisk_closed,
+                        f_ema=f_ema,
                     )
                 )
                 # 基线推进到减仓后状态（下一区间不重复计已实现亏损）。

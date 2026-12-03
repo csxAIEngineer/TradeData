@@ -7,6 +7,8 @@ v0.3 加凯利预算曲线关键点、f_used 末值、凯利归零次数、budge
 已实现亏损、标记 Calmar（年化收益/标记最大回撤，按 10m bar 数年化）。
 v0.4 报告 guard 门/ATR TP/放宽冷启动/reanchor 口径；``format_martin_v04_scan``
 加单笔均利/预算max/门拒列（W1-W5 观察）。
+v0.7 报告披露三项平滑（滚动窗/周采样/f_ema，非零才显示，旧预设报告一字不动）；
+``format_martin_v07_scan`` 加月均单/预算切换列（三资产同扫观察）。
 """
 
 from __future__ import annotations
@@ -288,6 +290,20 @@ def _kelly_block(result: SoxMartinResult, params: SoxMartinParams) -> list[str]:
             f"阻止小敞口噪声放大；原始 avg_exposure<1e-6 仍跳过）"
         )
     v05_text = "；v0.5 修复：" + "，".join(v05_parts) if v05_parts else ""
+    # v0.7 平滑披露（window/λ 非零才显示；旧预设报告一字不动）。
+    v07_parts = []
+    if params.kelly_window > 0:
+        v07_parts.append(
+            f"kelly_window={params.kelly_window}（滚动样本窗：经验凯利只用最近 "
+            f"{params.kelly_window} 个 unit_r，n/confidence 按参与估计样本数，更快忘记旧崩溃）"
+        )
+    if params.kelly_ema_lambda > 0:
+        v07_parts.append(
+            f"kelly_ema_lambda={params.kelly_ema_lambda:g}（f_ema=(1-λ)×f_raw+λ×f_ema_prev，"
+            f"首点=f_raw；f_used=min({params.max_strategy_pct:g}, f_ema×{params.kelly_fraction:g}×confidence)，"
+            f"预算渐变而非猛跳；探针仍兜底，归零计数按原始 f_raw）"
+        )
+    v07_text = "；v0.7 平滑：" + "，".join(v07_parts) if v07_parts else ""
     if params.range_mode == "channel":
         size_gate_text = (
             f"每档名义=预算×权重/{params.rung_count}（channel 跟价档位）；"
@@ -304,7 +320,7 @@ def _kelly_block(result: SoxMartinResult, params: SoxMartinParams) -> list[str]:
             f"（f∈[0,1] 步长 0.01）；f_used=min({params.max_strategy_pct:g}, f_raw×{params.kelly_fraction:g}×min(1,n/{2 * params.min_samples}))；"
             f"n<{params.min_samples} 暖机预算=初始权益×{params.warmup_pct:g}；"
             f"{size_gate_text}；"
-            f"名义>预算×{1 + params.rebalance_buffer:g} → deepest-first taker+滑点减仓{opt_text}{v05_text}。"
+            f"名义>预算×{1 + params.rebalance_buffer:g} → deepest-first taker+滑点减仓{opt_text}{v05_text}{v07_text}。"
         ),
         (
             f"凯利采样点 {len(pts)}；f_used 末值 {f_used_text}；末预算 {budget_text}；"
@@ -456,6 +472,39 @@ def format_martin_v05_scan(rows: Sequence[dict]) -> str:
     return "\n".join(lines)
 
 
+def format_martin_v07_scan(rows: Sequence[dict]) -> str:
+    """v0.7 三资产对照表（契约 v0.7 扫描列：平滑治跳跃又保保护观察）。
+
+    rows 每项：window/variant/realized_ret/mark_ret/mark_dd/entries（总进场，含末库存）/
+    per_month/kelly_zero/budget_switches（采样点预算变化次数）/budget_min/budget_max
+    （Decimal，采样点预算范围）/derisk_loss（Decimal，可 None）/derisk_n。
+    买入持有对照行 entries=None → "—"。
+    """
+    lines = [
+        "| 窗口 | 变体 | 已实现 | 标记 | 标记DD | 总进场 | 月均单 | 归零 | 预算切换 | 预算min-max | derisk亏 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in rows:
+        if r.get("entries") is None:  # 买入持有对照
+            lines.append(
+                f"| {r['window']} | {r['variant']} | {r['realized_ret']:+.2%} | {r['mark_ret']:+.2%} | "
+                f"— | — | — | — | — | — | — |"
+            )
+            continue
+        dl = r.get("derisk_loss")
+        dl_text = (
+            f"{_signed(q_cash(Decimal(str(dl))))}（{r['derisk_n']}笔）" if dl is not None else "—"
+        )
+        bmin = Decimal(str(r["budget_min"]))
+        bmax = Decimal(str(r["budget_max"]))
+        lines.append(
+            f"| {r['window']} | {r['variant']} | {r['realized_ret']:+.2%} | {r['mark_ret']:+.2%} | "
+            f"{r['mark_dd']:.2%} | {r['entries']} | {r['per_month']:.1f} | {r['kelly_zero']} | "
+            f"{r['budget_switches']} | {bmin:.0f}-{bmax:.0f} | {dl_text} |"
+        )
+    return "\n".join(lines)
+
+
 def _max_drawdown(curve: Sequence[Decimal]) -> float:
     """权益曲线峰谷最大回撤，占峰值的比例。已实现/标记两条曲线各自计算。"""
     if not curve:
@@ -484,6 +533,7 @@ __all__ = [
     "format_martin_scan",
     "format_martin_v04_scan",
     "format_martin_v05_scan",
+    "format_martin_v07_scan",
     "format_sox_martin_report",
     "mark_calmar",
 ]

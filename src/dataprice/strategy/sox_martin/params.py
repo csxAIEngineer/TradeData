@@ -1,6 +1,22 @@
-"""SOX 做多马丁网格的锁死参数（当前 v0.6 局部跟价网格 + 凯利层）。
+"""SOX 做多马丁网格的锁死参数（当前 v0.7 平滑凯利 + 局部跟价网格）。
 
 设计契约见 doc/sox_martin_v0.md。只做多、每单独立 TP、全仓强平建模。
+
+v0.7（平滑凯利，治"一个下跌卡没预算"；保留 v0.6 局部网格+guard+探针+地板）：
+v0.6 病灶——日采样+全历史经验凯利+对数目标尾部敏感 → 预算在 500/50 猛跳；
+单根跳空大跌的极端负 unit_r 使大 f 无效（1+f×r≤0），一个下跌就把预算卡到探针。
+三项平滑（旧预设钉 window=0/interval=144/lambda=0 完整复现 v0.6）：
+1. kelly_window=60（滚动样本窗）：经验凯利只用最近 60 个 unit_r 样本
+   （0=全历史旧语义），更快忘记旧崩溃，反弹恢复快。
+2. sample_interval_bars=1008（周采样，10m 一周）：聚合极端样本更平滑
+   （v0.5 已证周采样 derisk 学费 -13.5 vs 日采样 -77）。
+3. kelly_ema_lambda=0.5（f_raw 指数平滑）：f_ema=(1-λ)×f_raw+λ×f_ema_prev
+   （首点 f_ema=f_raw）；f_used=min(max_pct, f_ema×kelly_fraction×confidence)。
+   λ=0 不平滑（旧版）。探针底仓仍兜底；平滑只缓降落速度，不取消保护。
+联动定夺（lead 批准 2026-12-04）：min_samples 反映日历证据时长——周样本每个覆盖 7×
+时间，所需个数应更少。未显式指定时 min_samples=max(5, ceil(1440/interval))：
+周采样 1008→5（修 10 周未审批暖机裸奔）、日采样 144→10（v0.6 语义不变）。
+v0.4/v0.5/v0.6 预设显式钉 10、v0.3 钉 30（旧金样不动）。
 
 v0.6（局部跟价网格 + 凯利层，用户确认的正解）：凯利装错了几何——v0.2+ 全范围预留梯
 是崩溃捕捉器（牛市闲置），v0.1 局部跟价档位才是收入工具（牛市天天做T）。v0.6 把
@@ -85,8 +101,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-SOX_MARTIN_VERSION = "v0.6"
-SOX_MARTIN_VERSIONS = ("v0.1", "v0.2", "v0.3", "v0.4", "v0.5", "v0.6")
+SOX_MARTIN_VERSION = "v0.7"
+SOX_MARTIN_VERSIONS = ("v0.1", "v0.2", "v0.3", "v0.4", "v0.5", "v0.6", "v0.7")
 RANGE_MODES = ("channel", "full")
 GATE_MODES = ("none", "ema", "guard")
 TP_MODES = ("pct", "atr")
@@ -100,10 +116,13 @@ ATR_PERIOD = 14
 
 @dataclass(frozen=True)
 class SoxMartinParams:
-    """全部数字。``evaluated_params`` 返回 v0.6 默认值（channel 局部跟价几何 +
-    v0.5 凯利全套 + guard 门 + max_total_leverage=3）；``v05_params`` 复现 v0.5
-    （full + probe/floor），``v04_params``/``v03_params``/``v02_params``/``v01_params``
-    预设钉 probe_pct=0/exposure_floor=0，完整复现旧版。"""
+    """全部数字。``evaluated_params`` 返回 v0.7 默认值（channel 局部跟价几何 +
+    v0.5 凯利全套 + guard 门 + max_total_leverage=3 + 三项平滑 window60/interval1008/λ0.5）；
+    ``v06_params`` 复现 v0.6（channel + 凯利，日采样/全历史/无平滑），
+    ``v05_params`` 复现 v0.5（full + probe/floor），``v04_params``/``v03_params``/
+    ``v02_params``/``v01_params`` 预设钉 probe_pct=0/exposure_floor=0；
+    v01-v06 预设全部钉 kelly_window=0/sample_interval_bars=144/kelly_ema_lambda=0，
+    完整复现旧版。"""
 
     length: int = 20
     rung_count: int = 5
@@ -122,10 +141,14 @@ class SoxMartinParams:
     version: str = SOX_MARTIN_VERSION
     # --- v0.3 凯利资金预算层（kelly_enabled=False 时全部旁路，v0.2 语义一字不动） ---
     kelly_enabled: bool = True
-    sample_interval_bars: int = 144  # 10m×144 = 每日采样标记权益
+    sample_interval_bars: int = 1008  # v0.7 默认周采样（10m×1008）；旧预设钉 144（每日）
     kelly_fraction: float = 0.50  # v0.4 放宽：半凯利（v0.3 预设 0.25）
     max_strategy_pct: float = 0.5  # f_used 上限（整套策略最多半个权益）
-    min_samples: int = 10  # v0.4 放宽暖机阈值（v0.3 预设 30）；confidence=min(1,n/(2×min_samples))
+    # v0.7 联动定夺（lead 批准 2026-12-04）：None=按采样间隔自动解析——
+    # min_samples = max(5, ceil(1440/interval))（≈10 天日历证据、至少 5 个样本）：
+    # 周采样 1008→5（5 周证据）、日采样 144→10（v0.6 语义）。显式传入则尊重覆盖。
+    # v0.3 预设钉 30；v0.4/v0.5/v0.6 预设钉 10（旧金样不动）。
+    min_samples: int | None = None  # confidence=min(1,n/(2×min_samples))
     warmup_pct: float = 0.30  # v0.4 放宽（v0.3 预设 0.10）；n<min_samples 预算=参考权益×warmup_pct
     rebalance_buffer: float = 0.10  # 名义 > 预算×(1+buffer) 才减仓（防噪声换手）
     # --- v0.3 可选层 / v0.4 默认开启 ---
@@ -140,8 +163,15 @@ class SoxMartinParams:
     # --- v0.5 凯利瘫痪修复（旧预设钉 0 退回原语义） ---
     probe_pct: float = 0.05  # 永久探针底仓：过暖机后预算=ref×min(max_strategy_pct, max(f_used, probe_pct))
     exposure_floor: float = 0.10  # unit_r 分母地板：max(avg_exposure, floor)；原始 avg<1e-6 仍跳过
+    # --- v0.7 平滑凯利（旧预设钉 window=0/interval=144/lambda=0 退回 v0.6 语义） ---
+    kelly_window: int = 60  # 滚动样本窗：经验凯利只用最近 N 个 unit_r（0=全历史旧语义）
+    kelly_ema_lambda: float = 0.5  # f_ema=(1-λ)×f_raw+λ×f_ema_prev（首点=f_raw）；0=不平滑
 
     def __post_init__(self) -> None:
+        # v0.7 min_samples 联动：未显式指定时按采样间隔解析（周采样 5 / 日采样 10）。
+        if self.min_samples is None:
+            interval = self.sample_interval_bars if self.sample_interval_bars >= 1 else 1
+            object.__setattr__(self, "min_samples", max(5, (1440 + interval - 1) // interval))
         if self.length < 1:
             raise ValueError("length 至少为 1")
         if self.rung_count < 1:
@@ -201,26 +231,46 @@ class SoxMartinParams:
             raise ValueError("probe_pct 必须在 [0, 1] 内（0=退回文章纯语义）")
         if self.exposure_floor < 0:
             raise ValueError("exposure_floor 不能为负（0=退回原 eps 行为）")
+        if self.kelly_window < 0:
+            raise ValueError("kelly_window 不能为负（0=全历史旧语义）")
+        if not 0 <= self.kelly_ema_lambda < 1:
+            raise ValueError("kelly_ema_lambda 必须在 [0, 1) 内（0=不平滑；1=永久冻结首点，无意义）")
 
 
 def evaluated_params(**overrides: Any) -> SoxMartinParams:
-    """锁死的 v0.6 默认：channel 局部跟价几何（v0.1）+ v0.5 凯利全套（保护）：
+    """锁死的 v0.7 默认：channel 局部跟价几何（v0.1）+ v0.5 凯利全套（保护）+ 三项平滑：
 
     - range_mode="channel"：rung_k = mid − k×width 每根重算（跟价），
       TP = entry + tp_widths×width_at_entry（冻结，tp_widths=1.0，忽略 tp_mode）。
     - kelly_enabled=True：每档名义 = 预算×w_k/5（归一权重）；进场门 总名义+新档 ≤
       min(预算, 权益×max_total_leverage=3)；名义>预算×1.1 → deepest-first derisk。
     - v0.5 全套：probe_pct=0.05（预算恒≥探针）、exposure_floor=0.10、
-      sample_interval=144、kelly_fraction=0.5、min_samples=10、warmup_pct=0.30、
-      max_strategy_pct=0.5。
+      kelly_fraction=0.5、warmup_pct=0.30、max_strategy_pct=0.5。
+    - v0.7 三项平滑：kelly_window=60（滚动样本窗）、sample_interval=1008（周采样）、
+      kelly_ema_lambda=0.5（f_ema 指数平滑，f_used=min(max_pct, f_ema×fraction×conf)）。
+    - v0.7 联动定夺（lead 批准）：min_samples 未显式指定时按采样间隔解析
+      max(5, ceil(1440/interval))——周采样 1008→5、日采样 144→10（v0.6 语义）。
     - gate_mode="guard"：日线护栏锁崩溃段新档。无 SL；强平检查保留。
     - channel 不需要 reanchor（mid 自然跟价）：reanchor 参数在 channel 下忽略。
     """
     return SoxMartinParams(**overrides)
 
 
-# v0.2-v0.5 几何钉（v0.6 数据类默认已是 channel/lev3；旧版全范围梯 + lev1 完整复现）。
+# v0.2-v0.5 几何钉（v0.6+ 数据类默认已是 channel/lev3；旧版全范围梯 + lev1 完整复现）。
 _FULL_LOCKED = dict(range_mode="full", max_total_leverage=1.0)
+# v0.7 平滑关闭钉（v0.1-v0.6 预设全部钉 window=0/interval=144/lambda=0，完整复现旧版语义）。
+_V07_OFF = dict(kelly_window=0, sample_interval_bars=144, kelly_ema_lambda=0.0)
+
+
+def v06_params(**overrides: Any) -> SoxMartinParams:
+    """v0.6 预设：channel 局部跟价几何 + v0.5 凯利全套（probe0.05/floor0.10/guard/
+    tp_widths1.0/lev3），日采样 144/全历史 window=0/无平滑 lambda=0，完整复现 v0.6 金样。
+
+    v0.6 金样与 v0.6 单测用它构造，冻结值一字不动。
+    """
+    base = dict(version="v0.6", min_samples=10, **_V07_OFF)
+    base.update(overrides)
+    return SoxMartinParams(**base)
 
 
 def v05_params(**overrides: Any) -> SoxMartinParams:
@@ -229,7 +279,7 @@ def v05_params(**overrides: Any) -> SoxMartinParams:
 
     v0.5 金样与 v0.5 单测用它构造，冻结值一字不动。
     """
-    base = dict(version="v0.5", **_FULL_LOCKED)
+    base = dict(version="v0.5", min_samples=10, **_FULL_LOCKED, **_V07_OFF)
     base.update(overrides)
     return SoxMartinParams(**base)
 
@@ -249,7 +299,7 @@ def v04_params(**overrides: Any) -> SoxMartinParams:
 
     v0.4 金样与 v0.4 单测用它构造，冻结值一字不动。
     """
-    base = dict(version="v0.4", **_FULL_LOCKED, **_V05_OFF)
+    base = dict(version="v0.4", min_samples=10, **_FULL_LOCKED, **_V05_OFF, **_V07_OFF)
     base.update(overrides)
     return SoxMartinParams(**base)
 
@@ -260,7 +310,7 @@ def v03_params(**overrides: Any) -> SoxMartinParams:
 
     v0.3 金样与 v0.3 单测用它构造，冻结值一字不动。
     """
-    base = dict(version="v0.3", **_FULL_LOCKED, **_V03_LOCKED, **_V05_OFF)
+    base = dict(version="v0.3", **_FULL_LOCKED, **_V03_LOCKED, **_V05_OFF, **_V07_OFF)
     base.update(overrides)
     return SoxMartinParams(**base)
 
@@ -272,7 +322,7 @@ def v02_params(**overrides: Any) -> SoxMartinParams:
     无门/无重锚/pct TP/等权，probe_pct=0/exposure_floor=0。
     v0.2 金样与旧单测用它构造，冻结值一字不动。
     """
-    base = dict(version="v0.2", kelly_enabled=False, **_FULL_LOCKED, **_V03_LOCKED, **_V05_OFF)
+    base = dict(version="v0.2", kelly_enabled=False, **_FULL_LOCKED, **_V03_LOCKED, **_V05_OFF, **_V07_OFF)
     base.update(overrides)
     return SoxMartinParams(**base)
 
@@ -285,7 +335,7 @@ def v01_params(**overrides: Any) -> SoxMartinParams:
     """
     base = dict(
         range_mode="channel", max_total_leverage=1.0, version="v0.1",
-        kelly_enabled=False, **_V03_LOCKED, **_V05_OFF,
+        kelly_enabled=False, **_V03_LOCKED, **_V05_OFF, **_V07_OFF,
     )
     base.update(overrides)
     return SoxMartinParams(**base)
@@ -308,4 +358,5 @@ __all__ = [
     "v03_params",
     "v04_params",
     "v05_params",
+    "v06_params",
 ]

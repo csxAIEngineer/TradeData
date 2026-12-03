@@ -1,6 +1,7 @@
 """sox_martin v0.6（channel 局部跟价几何 + v0.5 凯利资金层）锁定参数下的逐笔金样。
-不连接数据库。v0.6 默认 evaluated_params() 构造（channel + kelly + probe0.05 + floor0.10
-+ guard + tp_widths1.0 + lev3）。
+不连接数据库。v0.7 升级后 evaluated_params() 已是 v0.7 默认（三项平滑）；本金样用
+v06_params() 预设构造（channel + kelly + probe0.05 + floor0.10 + guard + tp_widths1.0
++ lev3 + 日采样144/全历史/无平滑），冻结值一字不动。
 
 合成 10m 序列（6192 根，无随机噪声，完全确定）覆盖契约 v0.6 验收场景：
 **牛市局部网格密集做T + 凯利审批放大 → 崩溃 guard 锁 + 凯利收缩 derisk → 探针维持**。
@@ -37,7 +38,7 @@ import pytest
 
 from dataprice.strategy.candles import Candle
 from dataprice.strategy.sox_martin.backtest import run_sox_martin
-from dataprice.strategy.sox_martin.params import evaluated_params, v01_params
+from dataprice.strategy.sox_martin.params import v01_params, v06_params
 from dataprice.strategy.sox_martin.report import _max_drawdown
 from dataprice.timeutil import UTC
 
@@ -462,7 +463,9 @@ def _freeze(trades) -> list[tuple]:
 
 
 def _run():
-    return run_sox_martin(_golden_bars(), evaluated_params())
+    # v0.7 升级后 evaluated_params() 已是 v0.7 默认；本金样用 v06_params() 预设构造，
+    # 冻结值一字不动。
+    return run_sox_martin(_golden_bars(), v06_params())
 
 
 def test_golden_v06_trades_under_locked_params():

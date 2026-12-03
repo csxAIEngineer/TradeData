@@ -9,7 +9,9 @@
 - TP = entry + tp_widths×width_at_entry 冻结（width 后续变化不改已成交目标）/跳空按 TP 价
 - 凯利预算帽（≤0.5 权益）构造上不强平（深崩仍标记诚实）
 - 资金费沿用 / 无前视（前缀逐笔/曲线/采样点一致）/ channel 下 reanchor 忽略
-- 版本纪律：evaluated_params()=v0.6；v01..v05 预设完整复现旧版
+- 版本纪律：v06_params()=v0.6（日采样/全历史/无平滑）；v01..v05 预设完整复现旧版
+
+v0.7 升级后 evaluated_params() 已是 v0.7 默认（三项平滑）；本文件全部用 v06_params() 预设。
 
 channel TP = entry+width 离 mid 很近：崩穿多档后若当根 H 回到 mid 附近会当根做T。
 需要持仓跨根的场景用「低开盘+低 H」的阴跌 bar 逐根接档（_mw 按已收完 bar 算 mid/width）。
@@ -25,12 +27,12 @@ from dataprice.strategy.candles import Candle
 from dataprice.strategy.sox_martin.backtest import FundingEvent, run_sox_martin
 from dataprice.strategy.sox_martin.grid import channel_rung_weights, channel_series
 from dataprice.strategy.sox_martin.params import (
-    evaluated_params,
     v01_params,
     v02_params,
     v03_params,
     v04_params,
     v05_params,
+    v06_params,
 )
 from dataprice.timeutil import UTC
 
@@ -56,7 +58,7 @@ def _compact_params(**overrides):
     """紧凑凯利节奏（length=3 通道暖机 3 根、每 2 根采样、n≥2 过暖机）。"""
     base = dict(length=3, sample_interval_bars=2, min_samples=2)
     base.update(overrides)
-    return evaluated_params(**base)
+    return v06_params(**base)
 
 
 def _flat_bars(n: int, px: float = 100.0, start: int = 0) -> list[Candle]:
@@ -169,7 +171,7 @@ def test_channel_kelly_budget_cap_prevents_liquidation():
     bars = _flat_bars(6)
     bars.append(_bar(6, 100.0, 100.05, 0.49, 0.5))  # 崩穿五档后贴地
     bars.extend(_flat_bars(4, 0.5, start=7))
-    result = run_sox_martin(bars, evaluated_params(length=3, tp_widths=50.0))
+    result = run_sox_martin(bars, v06_params(length=3, tp_widths=50.0))
     assert result.liquidation is None
     assert result.peak_notional <= Decimal("500")  # max_strategy_pct 帽
     inv = result.open_inventory
@@ -245,7 +247,7 @@ def test_channel_guard_locks_crash_rungs():
     i = len(bars)
     bars.append(_bar(i, 89.0, 89.1, 17.0, 18.0))  # 崩穿全部跟价档位
     bars.append(_bar(i + 1, 18.0, 18.1, 17.9, 18.0))
-    result = run_sox_martin(bars, evaluated_params(), trade_start=bars[11 * 144].open_ts)
+    result = run_sox_martin(bars, v06_params(), trade_start=bars[11 * 144].open_ts)
     assert result.trades == ()
     assert result.gate_rejects >= 5
     assert result.budget_rejects == 0 and result.cap_rejects == 0  # guard 先于预算/帽
@@ -258,7 +260,7 @@ def test_channel_guard_neutral_passes_early_days():
     bars.append(_bar(i + 1, 99.7, 99.75, 99.65, 99.7))
     bars.append(_bar(i + 2, 100.5, 100.6, 100.4, 100.5))  # 跳空穿 TP
     bars.append(_bar(i + 3, 100.5, 100.55, 100.45, 100.5))
-    result = run_sox_martin(bars, evaluated_params())
+    result = run_sox_martin(bars, v06_params())
     assert result.gate_rejects == 0
     assert len([t for t in result.trades if t.entry_index == i]) == 2
 
@@ -331,13 +333,15 @@ def test_channel_reanchor_ignored():
 
 
 def test_v06_defaults_and_old_presets():
-    p = evaluated_params()
+    p = v06_params()
     assert p.version == "v0.6"
     assert p.range_mode == "channel" and p.kelly_enabled is True
     assert p.probe_pct == 0.05 and p.exposure_floor == 0.10
     assert p.gate_mode == "guard" and p.tp_widths == 1.0
     assert p.max_total_leverage == 3.0
     assert p.sample_interval_bars == 144 and p.kelly_fraction == 0.5
+    # v0.7 平滑关闭钉：v0.6 = 日采样/全历史/无平滑。
+    assert p.kelly_window == 0 and p.kelly_ema_lambda == 0.0
     assert p.min_samples == 10 and p.warmup_pct == 0.30 and p.max_strategy_pct == 0.5
     # v0.1 = channel + 凯利关 + lev1；v0.2-v0.5 = full + lev1 + 各自凯利配置。
     assert v01_params().range_mode == "channel" and v01_params().kelly_enabled is False
@@ -351,5 +355,5 @@ def test_v06_defaults_and_old_presets():
     assert v05_params().probe_pct == 0.05 and v05_params().exposure_floor == 0.10
     assert v05_params().version == "v0.5"
     # 预设可覆盖。
-    assert evaluated_params(max_total_leverage=1.0).max_total_leverage == 1.0
+    assert v06_params(max_total_leverage=1.0).max_total_leverage == 1.0
     assert v05_params(range_mode="channel").range_mode == "channel"
