@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help install up down bootstrap smoke feed backfill flow-backfill binance-backfill backtest sniper-backtest sniper-chart sniper-web macro-backfill test health
+.PHONY: help install up down bootstrap smoke feed backfill flow-backfill binance-backfill bn-backfill soxl-backfill backtest sniper-backtest sniper-chart sniper-web macro-backfill test health
 
 help:
 	@printf '%s\n' \
@@ -13,6 +13,8 @@ help:
 		'make backfill   从 OKX 拉 BTC-USDT 30m/60m 历史 K 线写入 ClickHouse' \
 		'make flow-backfill  从 Binance USD-M 拉 30m 主动买卖量写入 ClickHouse' \
 		'make binance-backfill  从 Binance 现货拉 BTCUSDT 5m，并合成 10m' \
+		'make bn-backfill  提示任意 Binance 现货标的回补命令（如 SOXLBUSDT）' \
+		'make soxl-backfill  拉 SOXLBUSDT/SOXSBUSDT 代币化 ETF 的 5m/30m/60m' \
 		'make backtest   用已入库 K 线跑 TPO+VWAP 回测' \
 		'make sniper-backtest  用 60m 和宏观门跑一击必杀' \
 		'make sniper-chart  提示如何把顺序单仓画成 HTML。文件写到仓库外' \
@@ -50,6 +52,15 @@ flow-backfill:
 
 binance-backfill:
 	uv run dataprice binance-backfill --symbol BTCUSDT --months 36 --freq 5m
+
+bn-backfill:
+	@printf '%s\n' \
+		'任意 Binance 现货标的（vision 有文件的）：' \
+		'  uv run dataprice bn-backfill --symbol SOXLBUSDT --months 6 --freq 30m --freq 60m'
+
+soxl-backfill:
+	uv run dataprice bn-backfill --symbol SOXLBUSDT --months 6 --freq 5m --freq 30m --freq 60m
+	uv run dataprice bn-backfill --symbol SOXSBUSDT --months 6 --freq 5m --freq 30m --freq 60m
 
 backtest:
 	uv run dataprice backtest

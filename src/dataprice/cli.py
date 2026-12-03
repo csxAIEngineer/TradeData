@@ -36,6 +36,23 @@ def main(argv: list[str] | None = None) -> None:
     spot.add_argument("--symbol", default="BTCUSDT")
     spot.add_argument("--months", type=int, default=36, help="大约 30 天算一个月，默认 36")
     spot.add_argument("--freq", default="5m", help="只支持 5m。10m 由完整的两根 5m 合成后一起写入")
+    bn = sub.add_parser(
+        "bn-backfill",
+        help="从 data.binance.vision 拉任意 Binance 现货标的（如 SOXLBUSDT/SOXSBUSDT）写入 market.bars",
+        description=(
+            "从 data.binance.vision 拉任意 Binance 现货标的写入 market.bars。"
+            "支持 5m、30m、60m（1h）；选 5m 时同时写入能配齐的 10m。"
+            "新标的上市前的月份没有文件，自动跳过。BTCUSDT 请用 binance-backfill。"
+        ),
+    )
+    bn.add_argument("--symbol", required=True, help="Binance 现货标的，如 SOXLBUSDT、SOXSBUSDT")
+    bn.add_argument("--months", type=int, default=6, help="大约 30 天算一个月，默认 6")
+    bn.add_argument(
+        "--freq",
+        action="append",
+        default=None,
+        help="5m、30m 或 60m（1h 会写成 60m）。可重复，默认 30m 和 60m",
+    )
     backtest = sub.add_parser(
         "backtest",
         help="用 market.bars 跑 TPO 价值区加当日 VWAP 收回",
@@ -191,6 +208,31 @@ def main(argv: list[str] | None = None) -> None:
         )
         if spot_result.skipped:
             logging.info("跳过 %s 个缺失文件: %s", len(spot_result.skipped), ", ".join(spot_result.skipped))
+    elif args.command == "bn-backfill":
+        from datetime import datetime
+
+        from dataprice.feed.binance_spot import backfill_binance_spot
+        from dataprice.timeutil import UTC
+
+        freqs = tuple(args.freq) if args.freq else ("30m", "60m")
+        try:
+            bn_result = backfill_binance_spot(
+                symbol=args.symbol,
+                freqs=freqs,
+                months=args.months,
+                now=datetime.now(UTC),
+            )
+        except (RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        logging.info(
+            "%s 写入完成: %s，%s → %s",
+            bn_result.symbol,
+            ", ".join(f"{freq} {count} 根" for freq, count in bn_result.written.items()),
+            bn_result.first_open,
+            bn_result.last_open,
+        )
+        if bn_result.skipped:
+            logging.info("跳过 %s 个缺失文件: %s", len(bn_result.skipped), ", ".join(bn_result.skipped))
     elif args.command == "backtest":
         from dataclasses import replace
         from datetime import datetime, timedelta

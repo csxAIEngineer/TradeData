@@ -45,6 +45,7 @@ make test
 | --- | --- |
 | `make backfill` | 从 OKX 拉 BTC-USDT 的 30m 和 60m，写入 `market.bars` |
 | `make binance-backfill` | 从 Binance 现货拉 BTCUSDT 5m，并合成 10m |
+| `make soxl-backfill` | 拉 SOXLBUSDT/SOXSBUSDT 代币化 ETF 的 5m/30m/60m（5m 合成 10m） |
 | `make flow-backfill` | 从 Binance USD-M 拉 30m 主动买卖量 |
 | `make backtest` | 用已入库 K 线跑 TPO + 当日 VWAP |
 | `make sniper-backtest` | 用 60m 和宏观门跑一击必杀 |
@@ -75,10 +76,23 @@ uv run dataprice sniper-web
 
 60 分钟在内存里收成 UTC 对齐的 4H 和日线，缺一根就不合成那一根。K 线多取回测起点前 120 天，宏观多取 400 天，用来暖日线 EMA 和 63 日宏观中位数。成交只从 `--months` 窗口里记。
 
+### 代币化股票（SOXL / SOXS）
+
+SOXL/SOXS 是 Direxion 半导体 3 倍做多/做空 ETF。Binance 现货有对应的代币化标的 `SOXLBUSDT`（2026-07-07 起）和 `SOXSBUSDT`（2026-07-29 起）；OKX 的 `XSOXL-USDT`/`XSOXS-USDT` 上市更晚，历史更短。回补走 Binance 官方 vision 文件：
+
+```shell
+uv run dataprice bn-backfill --symbol SOXLBUSDT --months 6 --freq 5m --freq 30m --freq 60m
+uv run dataprice bn-backfill --symbol SOXSBUSDT --months 6 --freq 5m --freq 30m --freq 60m
+```
+
+或 `make soxl-backfill` 一次拉两只。库内周期统一记 `5m`/`30m`/`60m`（vision URL 里 60m 是 `1h`），选 5m 时同时写入能配齐的 10m。月文件缺失（vision 有时延迟发布整月）自动回退该月日文件；上市前的月份没有任何文件，记入跳过名单，不中断。标的按交易所原名入库，和 `BTC-USDT`/`BTCUSDT` 互不覆盖。`BTCUSDT` 仍走 `binance-backfill`，`bn-backfill` 会拒绝它。
+
+注意：代币化标的的价格跟踪 underlying ETF，但交易所近乎全天成交，美股休市时段的 K 线流动性薄。underlying 本身的长历史日线（2010 年起，Yahoo 源）在 `var/soxl-soxs/`，与这里的交易所 K 线是两份数据。
+
 ## 代码分层
 
 - `dataprice.hotpath`：内存里的持仓、额度和出站队列。判断没有数据库调用。
-- `dataprice.session`：开盘前把 PostgreSQL 快照载入内存，另一个线程把成交写回账本。
+- `dataprice.session`：开盘前把 PostgreSQL 快照载入内存，另一个线程把成交写回账本。落盘幂等：重复订单/成交不重复动账；同一批连续失败 3 次移入死信（`outbox.dead_letters`）并记 ERROR，放行后续事件。
 - `dataprice.market`：ClickHouse 的 K 线和逐笔。
 - `dataprice.strategy`：TPO + VWAP，以及一击必杀。信号不读库。
 - `dataprice.factors`：ArcticDB 因子面板。`write` 返回版本号，回测用这个版本号或写入时刻做 as-of。

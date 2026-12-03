@@ -94,7 +94,7 @@ def test_missing_month_is_skipped_and_a_bad_checksum_is_not_stored():
 
     def get_bytes(url: str) -> bytes | None:
         seen.append(url)
-        if url.endswith("BTCUSDT-5m-2025-02.zip"):
+        if "2025-02" in url:
             return None
         if url.endswith("BTCUSDT-5m-2025-01.zip"):
             return blob

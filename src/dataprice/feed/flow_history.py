@@ -13,7 +13,6 @@ Binance USD-M ``BTCUSDT`` 30 分钟 K 线里的主动买量，主动卖量由总
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import time
 import urllib.error
@@ -25,10 +24,11 @@ from dataprice.config import Settings
 from dataprice.contracts import TakerFlow, require_name
 from dataprice.feed.binance_flow import (
     BINANCE_UM_SOURCE,
+    BINANCE_VISION,
     FLOW_FREQ,
-    archive_requests,
     parse_binance_kline_zip,
 )
+from dataprice.feed.vision import fetch_archives
 from dataprice.market.repo import MarketRepository, market_session
 from dataprice.timeutil import UTC, ensure_aware
 
@@ -93,13 +93,19 @@ def fetch_binance_taker_flow(
     start = ensure_aware(start)
     end = ensure_aware(end)
     received_at = ensure_aware(received_at or end)
+    blobs, skipped = fetch_archives(
+        inst_id,
+        FLOW_FREQ,
+        start,
+        end,
+        root=BINANCE_VISION,
+        get_bytes=get_bytes,
+        sleep_s=sleep_s,
+    )
+    if skipped:
+        log.info("缺失文件: %s", ", ".join(skipped))
     collected: list[TakerFlow] = []
-    requests = archive_requests(inst_id, FLOW_FREQ, start, end)
-    for index, (url, required) in enumerate(requests):
-        blob = _zip_bytes(url, get_bytes, required=required)
-        if blob is None:
-            log.info("跳过尚未发布的 %s", url.rsplit("/", 1)[-1])
-            continue
+    for _url, blob in blobs:
         collected.extend(
             parse_binance_kline_zip(
                 blob,
@@ -111,8 +117,6 @@ def fetch_binance_taker_flow(
                 end=end,
             )
         )
-        if sleep_s > 0 and index + 1 < len(requests):
-            time.sleep(sleep_s)
     return _dedupe(collected)
 
 
@@ -156,37 +160,6 @@ def insert_flow(
         batch = list(rows[offset : offset + chunk])
         total += repo.insert_taker_flow(batch)
     return total
-
-
-def _zip_bytes(url: str, get_bytes: GetBytes, *, required: bool) -> bytes | None:
-    blob = get_bytes(url)
-    if blob is None:
-        if required:
-            raise RuntimeError(f"缺少历史主动成交文件: {url}")
-        return None
-    _check_sha256(url, blob, get_bytes)
-    return blob
-
-
-def _check_sha256(url: str, blob: bytes, get_bytes: GetBytes) -> None:
-    checksum = get_bytes(url + ".CHECKSUM")
-    if not checksum:
-        log.info("没有校验文件，仍使用 %s", url.rsplit("/", 1)[-1])
-        return
-    expected = _checksum_hex(checksum)
-    if expected is None:
-        raise ValueError(f"无法读取校验和: {url}.CHECKSUM")
-    actual = hashlib.sha256(blob).hexdigest()
-    if actual != expected:
-        raise ValueError(f"校验和不匹配: {url}")
-
-
-def _checksum_hex(payload: bytes) -> str | None:
-    text = payload.decode("utf-8", errors="replace")
-    for token in text.replace("\n", " ").split():
-        if len(token) == 64 and all(char in "0123456789abcdefABCDEF" for char in token):
-            return token.lower()
-    return None
 
 
 def _store(

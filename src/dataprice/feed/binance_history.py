@@ -5,23 +5,23 @@
     uv run dataprice binance-backfill --symbol BTCUSDT --months 36 --freq 5m
 
 标的写成 ``BTCUSDT``，和 OKX 现货的 ``BTC-USDT`` 30m/60m 分开，不会覆盖那两档。
-10 分钟只在两根 UTC 对齐的 5 分钟都在时生成。月文件或日文件 404 就跳过并记名字，
-不补 K 线。校验和不匹配则整次失败，不把坏包写进库。不下载 1 分钟。
+10 分钟只在两根 UTC 对齐的 5 分钟都在时生成。月文件 404 自动回退该月日文件
+（vision 月文件有时延迟发布）；仍缺的文件记入跳过名单。校验和不匹配则整次失败，
+不把坏包写进库。不下载 1 分钟。
 """
 
 from __future__ import annotations
 
 import logging
-import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from dataprice.config import Settings
 from dataprice.contracts import Bar, require_name
-from dataprice.feed.binance_flow import archive_requests
 from dataprice.feed.binance_klines import BINANCE_SPOT, aggregate_10m, parse_spot_kline_zip
-from dataprice.feed.flow_history import _check_sha256, default_get_bytes
+from dataprice.feed.flow_history import default_get_bytes
+from dataprice.feed.vision import fetch_archives
 from dataprice.market.repo import MarketRepository, market_session
 from dataprice.timeutil import UTC, ensure_aware
 
@@ -110,21 +110,21 @@ def fetch_spot_bars(
     sleep_s: float = 0.05,
     received_at: datetime | None = None,
 ) -> tuple[list[Bar], tuple[str, ...]]:
-    """下载现货 5 分钟。404 记入跳过名单，不中断其它月份。"""
+    """下载现货 5 分钟。月文件缺失自动回退日文件；仍缺的记入跳过名单。"""
     start = ensure_aware(start)
     end = ensure_aware(end)
     received_at = ensure_aware(received_at or end)
+    blobs, skipped = fetch_archives(
+        symbol,
+        SPOT_FREQ,
+        start,
+        end,
+        root=BINANCE_SPOT,
+        get_bytes=get_bytes,
+        sleep_s=sleep_s,
+    )
     collected: list[Bar] = []
-    skipped: list[str] = []
-    requests = archive_requests(symbol, SPOT_FREQ, start, end, root=BINANCE_SPOT)
-    for index, (url, _required) in enumerate(requests):
-        name = url.rsplit("/", 1)[-1]
-        blob = get_bytes(url)
-        if blob is None:
-            skipped.append(name)
-            log.info("跳过缺失的 %s", name)
-            continue
-        _check_sha256(url, blob, get_bytes)
+    for _url, blob in blobs:
         collected.extend(
             parse_spot_kline_zip(
                 blob,
@@ -135,10 +135,7 @@ def fetch_spot_bars(
                 end=end,
             )
         )
-        log.info("已读 %s (%s/%s)", name, index + 1, len(requests))
-        if sleep_s > 0 and index + 1 < len(requests):
-            time.sleep(sleep_s)
-    return _dedupe(collected), tuple(skipped)
+    return _dedupe(collected), skipped
 
 
 def insert_bars(
