@@ -359,6 +359,45 @@ def main(argv: list[str] | None = None) -> None:
     idxarb.add_argument("--borrow-annual", type=float, default=0.08, help="借券年化成本，默认 0.08")
     idxarb.add_argument("--fee", type=float, default=0.001, help="单边手续费，默认 0.001")
     idxarb.add_argument("--slippage-bps", type=float, default=2.0, help="单边滑点基点，默认 2")
+    unlev = sub.add_parser(
+        "sox-unlev-backtest",
+        help="无杠杆多头日频择时持有 SMH/SOXL/篮子 v0.1（V0买入持有/V1 φ体制/V2 SMA趋势/V3波动目标/V4双动量）",
+        description=(
+            "SOX 无杠杆多头日频择时 v0.1（契约 doc/sox_unlev_v0.md）。"
+            "全部无杠杆、多头、空仓部分现金 0 收益、无借券（无空头）。信号 t 收盘判定、t+1 生效（无前视）。"
+            "V0 买入持有（首日满仓）/ V1 φ 体制（rolling_ar1>thresh 持有否则空仓）/ "
+            "V2 SMA 趋势（close>SMA_n 持有否则空仓）/ V3 波动率目标（pos=min(1,target_vol/realized_vol)，≤1）/ "
+            "V4 双动量（φ>thresh 且 close>SMA_n）。换手成本 |Δpos|×(taker+滑点)，末日收盘不再平衡。"
+            "资产：smh|soxl 读真实 var/sox-index/real/{SMH,SOXL}.csv 的 adjclose 日收益；"
+            "basket_eq|basket_cap 读 OKX market.bars 10 成分股日线合成等权/市值权 constant-mix 篮子。"
+            "指标复用 sox_martin.evaluate + 扩展（Ulcer/VaR95/CVaR95/偏度/峰度/Omega/尾比/恢复因子/成本占比）。"
+            "年化 days_per_year 可配（默认 365，真实 ETF 绝对阈值裁决可用 252）。"
+            "参数锁在 sox_unlev.evaluated_params()，命令行覆盖全部扫描对象。"
+        ),
+    )
+    unlev.add_argument(
+        "--asset",
+        choices=("smh", "soxl", "basket_eq", "basket_cap"),
+        default="smh",
+        help="标的，默认 smh（真实 SMH 长样本主战场）；basket_eq/basket_cap 为 OKX 合成篮子",
+    )
+    unlev.add_argument(
+        "--variant",
+        choices=("v0", "v1", "v2", "v3", "v4"),
+        default="v0",
+        help="策略变体，默认 v0 买入持有",
+    )
+    unlev.add_argument("--start", default="2025-01-01", help="起始（包含）。YYYY-MM-DD 或 ISO。默认 2025-01-01（真实数据起点）")
+    unlev.add_argument("--end", help="结束（不包含）。默认现在")
+    unlev.add_argument("--ar-window", type=int, default=40, help="滚动 AR(1) 窗（日），默认 40（扫描对象 20-60）")
+    unlev.add_argument("--phi-thresh", type=float, default=0.0, help="φ 体制阈值 φ>thresh，默认 0.0（扫描对象 -0.1/0/0.1）")
+    unlev.add_argument("--sma-n", type=int, default=50, help="趋势 SMA（日），默认 50（扫描对象 20/50/100/200）")
+    unlev.add_argument("--target-vol", type=float, default=0.25, help="波动率目标（年化），默认 0.25（扫描对象 0.15/0.25/0.35）")
+    unlev.add_argument("--vol-window", type=int, default=20, help="realized_vol 窗（日），默认 20")
+    unlev.add_argument("--days-per-year", type=float, default=365.0, help="年化口径，默认 365；真实 ETF 绝对阈值裁决可用 252")
+    unlev.add_argument("--fee", type=float, default=0.0005, help="换手 taker 费率（每边），默认 0.0005")
+    unlev.add_argument("--slippage-bps", type=float, default=2.0, help="换手不利滑点基点（每边），默认 2")
+    unlev.add_argument("--equity", type=float, default=1000.0, help="初始权益，默认 1000")
     args = parser.parse_args(argv)
     if args.command == "bootstrap":
         from dataprice.bootstrap import bootstrap
@@ -894,6 +933,48 @@ def main(argv: list[str] | None = None) -> None:
         except (RuntimeError, ValueError) as exc:
             parser.error(str(exc))
         for line in format_index_arb(out).splitlines():
+            logging.info("%s", line)
+    elif args.command == "sox-unlev-backtest":
+        from dataclasses import replace
+        from datetime import datetime
+        from decimal import Decimal
+
+        from dataprice.strategy.sox_channel.backtest import parse_time
+        from dataprice.strategy.sox_unlev.backtest import run_sox_unlev
+        from dataprice.strategy.sox_unlev.params import evaluated_params as unlev_evaluated_params
+        from dataprice.strategy.sox_unlev.report import format_sox_unlev_report
+        from dataprice.timeutil import UTC
+
+        try:
+            start_at = parse_time(args.start)
+            end_at = parse_time(args.end) if args.end else datetime.now(UTC)
+            if start_at >= end_at:
+                raise ValueError("start 必须早于 end")
+        except ValueError as exc:
+            parser.error(str(exc))
+        try:
+            unlev_params = replace(
+                unlev_evaluated_params(),
+                ar_window=args.ar_window,
+                phi_thresh=args.phi_thresh,
+                sma_n=args.sma_n,
+                target_vol=args.target_vol,
+                vol_window=args.vol_window,
+                days_per_year=args.days_per_year,
+                fee_taker=args.fee,
+                slippage_bps=args.slippage_bps,
+                equity=Decimal(str(args.equity)),
+            )
+            unlev_result = run_sox_unlev(
+                args.asset,
+                args.variant,
+                start=start_at,
+                end=end_at,
+                params=unlev_params,
+            )
+        except (RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        for line in format_sox_unlev_report(unlev_result, unlev_params).splitlines():
             logging.info("%s", line)
     else:
         parser.error(args.command)
