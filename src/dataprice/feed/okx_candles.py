@@ -19,15 +19,15 @@ OKX_CANDLES_URL = "https://www.okx.com/api/v5/market/candles"
 OKX_HISTORY_URL = "https://www.okx.com/api/v5/market/history-candles"
 OKX_SOURCE = "okx"
 
-# 本仓库 freq -> OKX bar 参数。60m 是 1 小时。
-OKX_BAR = {"30m": "30m", "60m": "1H"}
+# 本仓库 freq -> OKX bar 参数。60m 是 1 小时；1d/4h 给代币化股票/指数研究用。
+OKX_BAR = {"30m": "30m", "60m": "1H", "4h": "4H", "1d": "1D"}
 
 
 def okx_bar(freq: str) -> str:
     try:
         return OKX_BAR[freq]
     except KeyError as exc:
-        raise ValueError(f"OKX K 线只回补 30m 和 60m，收到 {freq}") from exc
+        raise ValueError(f"OKX K 线只回补 {', '.join(OKX_BAR)}，收到 {freq}") from exc
 
 
 def parse_okx_candle_payload(

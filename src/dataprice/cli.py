@@ -179,6 +179,15 @@ def main(argv: list[str] | None = None) -> None:
         ),
     )
     ft.add_argument("--source", required=True, help="freqtrade futures 数据目录")
+    okxeq = sub.add_parser(
+        "okx-equity-backfill",
+        help="回补 OKX 代币化股票/ETF（X 前缀）日线，原名入库",
+        description="拉 OKX X 前缀代币化股票/ETF 历史日线入 market.bars（原名如 XNVDA-USDT）。幂等。",
+    )
+    okxeq.add_argument("--symbols", required=True, help="逗号分隔，如 XNVDA-USDT,XSOXL-USDT,XSMH-USDT")
+    okxeq.add_argument("--freq", default="1d", help="周期，默认 1d（支持 1d/4h/60m/30m）")
+    okxeq.add_argument("--start", default="2026-07-01", help="UTC 起始，默认 2026-07-01")
+    okxeq.add_argument("--end", help="UTC 结束，默认现在")
     sox = sub.add_parser(
         "sox-channel-backtest",
         help="用 5m/10m/30m/60m 跑 SOX 通道震荡 v0.1（range 回归中轨 + trend 顺势 + 日线护栏）",
@@ -334,6 +343,22 @@ def main(argv: list[str] | None = None) -> None:
     regime.add_argument("--equity", type=float, default=1000.0, help="初始权益，默认 1000")
     regime.add_argument("--fee-taker", type=float, default=None, help="换手 taker 费率，默认 0.0005")
     regime.add_argument("--slippage-bps", type=float, default=None, help="换手不利滑点基点，默认 2")
+    idxarb = sub.add_parser(
+        "sox-index-arb",
+        help="半导体成分股合成篮子 + XSOXL/XSMH 对冲套利分析（CE 套利/基差/再平衡溢价）",
+        description=(
+            "用 OKX 代币化半导体成分股合成指数篮子，与 XSOXL/XSMH 对冲套利。"
+            "做空约束：成分股+XSMH 可保证金做空，XSOXL/XSOXS 不可空。"
+            "结构：CE 套利（多XSOXL+空3×篮子，φ 体制择时）、篮子vsXSMH基差、等权再平衡溢价。"
+            "成本含手续费+滑点+借券。日线，共同交易日历对齐。"
+        ),
+    )
+    idxarb.add_argument("--start", default="2026-07-01", help="UTC 起始，默认 2026-07-01")
+    idxarb.add_argument("--end", help="UTC 结束，默认现在")
+    idxarb.add_argument("--ar-window", type=int, default=40, help="CE 择时滚动 AR(1) 窗（日），默认 40（利润点平台 40-50）")
+    idxarb.add_argument("--borrow-annual", type=float, default=0.08, help="借券年化成本，默认 0.08")
+    idxarb.add_argument("--fee", type=float, default=0.001, help="单边手续费，默认 0.001")
+    idxarb.add_argument("--slippage-bps", type=float, default=2.0, help="单边滑点基点，默认 2")
     args = parser.parse_args(argv)
     if args.command == "bootstrap":
         from dataprice.bootstrap import bootstrap
@@ -607,6 +632,18 @@ def main(argv: list[str] | None = None) -> None:
             counts["funding"],
             counts["skipped"],
         )
+    elif args.command == "okx-equity-backfill":
+        from dataprice.feed.okx_equity import backfill_okx_equity
+        from dataprice.strategy.sox_channel.backtest import parse_time as eq_parse_time
+
+        symbols = tuple(s.strip() for s in args.symbols.split(",") if s.strip())
+        try:
+            start_at = eq_parse_time(args.start)
+            end_at = eq_parse_time(args.end) if args.end else None
+            written = backfill_okx_equity(symbols, freq=args.freq, start=start_at, end=end_at)
+        except (RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        logging.info("OKX 代币化股票回补完成: %s", written)
     elif args.command == "macro-backfill":
         from dataprice.strategy.sniper.fetch import fetch_macro_book
         from dataprice.strategy.sniper.macro_gate import parse_macro_csv
@@ -835,6 +872,28 @@ def main(argv: list[str] | None = None) -> None:
             parser.error(str(exc))
         logging.info("%s 10m→日线", args.symbol)
         for line in format_sox_regime_report(regime_result, regime_params).splitlines():
+            logging.info("%s", line)
+    elif args.command == "sox-index-arb":
+        from datetime import datetime
+
+        from dataprice.strategy.sox_index.analysis import format_index_arb, run_index_arb
+        from dataprice.strategy.sox_channel.backtest import parse_time as regime_parse_time
+        from dataprice.timeutil import UTC
+
+        try:
+            start_at = regime_parse_time(args.start)
+            end_at = regime_parse_time(args.end) if args.end else datetime.now(UTC)
+            out = run_index_arb(
+                start=start_at,
+                end=end_at,
+                ar_window=args.ar_window,
+                borrow_annual=args.borrow_annual,
+                fee=args.fee,
+                slip=args.slippage_bps / 10_000.0,
+            )
+        except (RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        for line in format_index_arb(out).splitlines():
             logging.info("%s", line)
     else:
         parser.error(args.command)
