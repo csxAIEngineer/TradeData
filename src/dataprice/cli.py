@@ -311,6 +311,29 @@ def main(argv: list[str] | None = None) -> None:
     martin.add_argument("--sample-interval", type=int, default=None, help="凯利采样间隔 bar 数，v0.7 默认 1008（10m 每周）；144=每日（v0.1-v0.6 预设钉 144）")
     martin.add_argument("--kelly-window", type=int, default=None, help="v0.7 滚动样本窗：经验凯利只用最近 N 个 unit_r 样本，默认 60；0=全历史（旧预设钉 0）")
     martin.add_argument("--kelly-ema-lambda", type=float, default=None, help="v0.7 f_raw 指数平滑系数 λ∈[0,1)：f_ema=(1-λ)×f_raw+λ×f_ema_prev（首点=f_raw），默认 0.5；0=不平滑（旧预设钉 0）")
+    regime = sub.add_parser(
+        "sox-regime-backtest",
+        help="用 10m 合成日线跑 SOX 滚动 AR(1) 体制择时 v0.1（动量体制趋势跟随，均值回归空仓）",
+        description=(
+            "SOX 滚动 AR(1) 体制择时趋势跟随 v0.1（文献 2504.20116）。"
+            "日对数收益滚动窗 OLS（含截距）估 φ：φ>phi_thresh → 动量体制，"
+            "日收盘>SMA_trend 做多 +lev、否则做空 −lev；均值回归体制空仓避 LETF 损耗。"
+            "信号 t 日收盘判定、t+1 日生效（无前视），日频再平衡，权益复利，"
+            "日频 MTM（已实现=标记）。换手成本 |Δpos|×(taker+滑点)，资金费按日聚合计当日持仓。"
+            "10m 合成 UTC 日线（缺根日不合成），暖机 max(ar_window+1,trend_sma)+10 天。"
+            "参数锁在 sox_regime.evaluated_params()，命令行覆盖全部扫描对象。"
+        ),
+    )
+    regime.add_argument("--symbol", default="SOXLUSDT-PERP")
+    regime.add_argument("--start", default="2026-05-15", help="UTC 起始，包含该时刻。YYYY-MM-DD 或 ISO 时间。默认 2026-05-15（SOXL 数据起点）")
+    regime.add_argument("--end", help="UTC 结束，不包含该时刻。默认现在")
+    regime.add_argument("--ar-window", type=int, default=60, help="滚动 AR(1) 窗（日），默认 60（扫描对象）")
+    regime.add_argument("--phi-thresh", type=float, default=0.0, help="动量体制阈值 φ>thresh，默认 0.0（扫描对象）")
+    regime.add_argument("--trend-sma", type=int, default=20, help="趋势 SMA（日），默认 20（扫描对象）")
+    regime.add_argument("--leverage", type=float, default=1.0, help="目标仓位 ±lev，默认 1.0（扫描对象）")
+    regime.add_argument("--equity", type=float, default=1000.0, help="初始权益，默认 1000")
+    regime.add_argument("--fee-taker", type=float, default=None, help="换手 taker 费率，默认 0.0005")
+    regime.add_argument("--slippage-bps", type=float, default=None, help="换手不利滑点基点，默认 2")
     args = parser.parse_args(argv)
     if args.command == "bootstrap":
         from dataprice.bootstrap import bootstrap
@@ -770,6 +793,48 @@ def main(argv: list[str] | None = None) -> None:
         except (RuntimeError, ValueError) as exc:
             parser.error(str(exc))
         for line in format_sox_martin_report(martin_result, martin_params).splitlines():
+            logging.info("%s", line)
+    elif args.command == "sox-regime-backtest":
+        from dataclasses import replace
+        from datetime import datetime
+        from decimal import Decimal
+
+        from dataprice.strategy.sox_channel.backtest import parse_time
+        from dataprice.strategy.sox_regime.backtest import run_stored_sox_regime
+        from dataprice.strategy.sox_regime.params import evaluated_params as regime_evaluated_params
+        from dataprice.strategy.sox_regime.report import format_sox_regime_report
+        from dataprice.timeutil import UTC
+
+        try:
+            start_at = parse_time(args.start)
+            end_at = parse_time(args.end) if args.end else datetime.now(UTC)
+            if start_at >= end_at:
+                raise ValueError("start 必须早于 end")
+        except ValueError as exc:
+            parser.error(str(exc))
+        regime_overrides: dict = {
+            "equity": Decimal(str(args.equity)),
+            "ar_window": args.ar_window,
+            "phi_thresh": args.phi_thresh,
+            "trend_sma": args.trend_sma,
+            "leverage": args.leverage,
+        }
+        if args.fee_taker is not None:
+            regime_overrides["fee_taker"] = args.fee_taker
+        if args.slippage_bps is not None:
+            regime_overrides["slippage_bps"] = args.slippage_bps
+        try:
+            regime_params = replace(regime_evaluated_params(), **regime_overrides)
+            regime_result = run_stored_sox_regime(
+                symbol=args.symbol,
+                start=start_at,
+                end=end_at,
+                params=regime_params,
+            )
+        except (RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        logging.info("%s 10m→日线", args.symbol)
+        for line in format_sox_regime_report(regime_result, regime_params).splitlines():
             logging.info("%s", line)
     else:
         parser.error(args.command)
