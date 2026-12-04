@@ -63,18 +63,22 @@ def backtest_ce_arb(
     slip: float = 0.0002,
     phi: Sequence[float] | None = None,
     phi_thresh: float = 0.0,
+    leverage: float = 1.0,
     name: str = "CE套利",
 ) -> ArbResult:
-    """多 1 LETF + 空 β 标的。
+    """多 lev LETF + 空 lev×β 标的（lev=1 为基准）。
 
-    hold：买入持有对冲，权益 = 1 + 累积CE（捕获复利效应，2504 §342）。
-    daily：每日再平衡 1:−β，日收益 = r_L − β·r_B（捕获每日跟踪偏差，非复利）。
+    hold：买入持有对冲，权益 = 1 + lev×累积CE（捕获复利效应，2504 §342）。
+      lev>1 时多头超出权益部分融资（debt），按 borrow_annual 计息；空头借券同利率。
+    daily：每日再平衡 lev:−lev×β，日收益 = lev×(r_L − β·r_B)（捕获每日跟踪偏差，非复利）。
     phi 给定时只在 φ>thresh 持仓（体制择时），空仓日权益冻结。
     """
     if len(letf_returns) != len(underlying_returns):
         raise ValueError("收益序列必须等长")
     if mode not in ("hold", "daily"):
         raise ValueError("mode 只能是 hold 或 daily")
+    if leverage < 1.0:
+        raise ValueError("leverage 至少 1.0")
     n = len(letf_returns)
     cost_rate = fee + slip
     borrow_daily = borrow_annual / TRADING_DAYS
@@ -88,23 +92,25 @@ def backtest_ce_arb(
     long_v = 0.0
     short_v = 0.0
     cash = 0.0
+    debt = 0.0
     in_pos = False
 
     def _enter(eq: float) -> None:
-        nonlocal long_v, short_v, cash, in_pos, cost_total
-        c = eq * (1.0 + beta) * cost_rate
+        nonlocal long_v, short_v, cash, debt, in_pos, cost_total
+        long_v = eq * leverage
+        short_v = eq * leverage * beta
+        debt = eq * (leverage - 1.0)        # 多头超出权益的融资
+        c = (long_v + short_v) * cost_rate
         cost_total += c
-        long_v = eq                 # 全部权益做多 LETF
-        short_v = eq * beta         # 空 β 倍名义
-        cash = eq * beta - c        # 空頭 proceeds 作 collateral，扣进场费
+        cash = short_v - c                  # 空头 proceeds 作 collateral，扣进场费
         in_pos = True
 
     def _exit() -> None:
-        nonlocal long_v, short_v, cash, in_pos, cost_total, equity
+        nonlocal long_v, short_v, cash, debt, in_pos, cost_total, equity
         c = (long_v + short_v) * cost_rate
         cost_total += c
-        equity = long_v + cash - short_v - c
-        long_v = short_v = cash = 0.0
+        equity = long_v + cash - short_v - debt - c
+        long_v = short_v = cash = debt = 0.0
         in_pos = False
 
     for t in range(n):
@@ -121,17 +127,19 @@ def backtest_ce_arb(
             if in_pos:
                 long_v *= 1.0 + letf_returns[t]
                 short_v *= 1.0 + underlying_returns[t]
-                b = short_v * borrow_daily
-                borrow_total += b
-                cash -= b
-                equity = long_v + cash - short_v
+                b_short = short_v * borrow_daily
+                b_debt = debt * borrow_daily
+                debt += b_debt
+                borrow_total += b_short + b_debt
+                cash -= b_short
+                equity = long_v + cash - short_v - debt
                 active += 1
         else:  # daily
             if want:
-                gross = equity * (letf_returns[t] - beta * underlying_returns[t])
-                turnover = equity * (abs(letf_returns[t]) + beta * abs(underlying_returns[t]))
-                c = turnover * cost_rate + equity * (1.0 + beta) * cost_rate / TRADING_DAYS
-                b = equity * beta * borrow_daily
+                gross = equity * leverage * (letf_returns[t] - beta * underlying_returns[t])
+                turnover = equity * leverage * (abs(letf_returns[t]) + beta * abs(underlying_returns[t]))
+                c = turnover * cost_rate + equity * leverage * (1.0 + beta) * cost_rate / TRADING_DAYS
+                b = equity * leverage * beta * borrow_daily + equity * (leverage - 1.0) * borrow_daily
                 cost_total += c
                 borrow_total += b
                 equity = equity + gross - c - b

@@ -104,3 +104,30 @@ def test_basis_arb_zero_spread_zero_cost_flat():
 def test_basis_arb_positive_spread_profits():
     r = backtest_basis_arb([0.02, 0.02], [0.01, 0.01], borrow_annual=0.0, fee=0.0, slip=0.0)
     assert r.equity_curve[-1] > 1.0
+
+
+def test_ce_arb_leverage_scales_payoff():
+    letf = [0.20, -0.20, 0.10]
+    under = [0.10, -0.10, 0.05]
+    r1 = backtest_ce_arb(letf, under, beta=2.0, mode="hold", leverage=1.0, borrow_annual=0.0, fee=0.0, slip=0.0)
+    r5 = backtest_ce_arb(letf, under, beta=2.0, mode="hold", leverage=5.0, borrow_annual=0.0, fee=0.0, slip=0.0)
+    ce = compounding_effect(letf, under, 2.0)
+    # 无成本无借券：lev=1 权益=1+CE，lev=5 权益=1+5×CE
+    assert r1.equity_curve[-1] == pytest.approx(1.0 + ce[-1])
+    assert r5.equity_curve[-1] == pytest.approx(1.0 + 5.0 * ce[-1])
+
+
+def test_ce_arb_leverage_below_one_raises():
+    with pytest.raises(ValueError, match="leverage"):
+        backtest_ce_arb([0.01], [0.01], leverage=0.5)
+
+
+def test_ce_arb_leverage_financing_cost():
+    letf = [0.0] * 10
+    under = [0.0] * 10
+    free = backtest_ce_arb(letf, under, mode="hold", leverage=5.0, borrow_annual=0.0, fee=0.0, slip=0.0)
+    costly = backtest_ce_arb(letf, under, mode="hold", leverage=5.0, borrow_annual=0.08, fee=0.0, slip=0.0)
+    # 零收益但 5x 融资+借券成本 → 权益下降
+    assert free.equity_curve[-1] == pytest.approx(1.0)
+    assert costly.equity_curve[-1] < 1.0
+    assert costly.borrow_total > 0
